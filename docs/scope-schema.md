@@ -1,0 +1,117 @@
+# Skema `scope.yaml` & Urutan Evaluasi Guardrails
+
+> Status: **Terkunci** (2026-12-16). File ini adalah acuan tunggal untuk struktur `config/scope.yaml` dan urutan validasi di `src/harness/guardrails.py`.
+
+`scope.yaml` adalah **single source of truth** untuk apa yang boleh dan tidak boleh dilakukan sistem dalam satu engagement. Tanpa file ini (atau jika tidak valid), sistem **tidak boleh jalan** — ini wajib divalidasi di awal `main.py` sebelum Seed Node maupun Planner dipanggil.
+
+## 1. Struktur Lengkap
+
+```yaml
+version: 1
+
+engagement:
+  name: "example-engagement-2026"
+  authorized_by: "Nama Klien / Referensi Dokumen Otorisasi"
+  authorization_ref: "docs/authorization-letter.pdf"   # wajib ada dokumennya
+  start_date: "2026-12-16"
+  end_date: "2026-12-30"
+
+targets:
+  allowed:
+    - type: domain
+      value: "*.example-target.com"
+    - type: cidr
+      value: "203.0.113.0/24"
+  denied:                      # override eksplisit, dicek SEBELUM allowed
+    - type: domain
+      value: "billing.example-target.com"
+
+actions:
+  allowed:
+    - recon
+    - scan
+    - fuzz
+    - enum
+    - exploit_check            # hanya non-destructive / proof-of-concept
+  denied:
+    - exploit_execute          # tidak ada eksekusi exploit penuh
+    - dos
+    - data_exfiltration
+    - credential_bruteforce_live
+
+rate_limits:
+  requests_per_second: 5
+  max_concurrent_connections: 10
+
+sandbox_network:
+  egress_allowlist:
+    - "*.example-target.com"
+    - "203.0.113.0/24"
+  deny_host_network: true      # sandbox tidak boleh lihat jaringan host/orchestrator
+
+escalation:
+  on_circuit_breaker_trip: "pause_and_notify"
+  notify_channel: "human-review"
+```
+
+## 2. Penjelasan Tiap Bagian
+
+### `engagement`
+Metadata administratif. `authorization_ref` wajib menunjuk ke dokumen otorisasi nyata — ini bukan sekadar dokumentasi, tapi syarat etis/hukum sebelum run apa pun dimulai. `start_date`/`end_date` dicek di guardrails: di luar rentang ini, semua Intent otomatis `BLOCKED`.
+
+### `targets`
+- `allowed`: daftar domain/CIDR/IP yang jadi dasar Seed Node (lihat `architecture.md` §4) dan dasar validasi tiap Intent.
+- `denied`: pengecualian eksplisit (mis. subdomain sensitif yang tidak boleh disentuh walau masuk wildcard `allowed`). **Selalu dicek lebih dulu dan selalu menang** atas `allowed` — ini mencegah celah logika klasik "allow-list yang lupa exclude sesuatu".
+
+### `actions`
+Granular per jenis aksi, selaras dengan `IntentType` di `state-contract.md`, plus level yang lebih halus untuk aksi destruktif (`exploit_execute`, `dos`, dll. yang **tidak** punya padanan `IntentType` resmi — kalau sebuah Intent butuh aksi ini, itu sendiri sinyal bahwa Intent tersebut salah desain).
+- `exploit_check` (boleh) ≠ `exploit_execute` (default tidak boleh) — pembedaan ini sengaja granular karena proyek ini untuk *authorized security testing*, bukan automated exploitation penuh.
+- `denied` di sini juga menang mutlak atas `allowed`.
+
+### `rate_limits`
+Dicek di guardrails sebelum eksekusi skrip; juga diteruskan sebagai parameter ke fungsi-fungsi di `tools_sdk` yang melakukan request berulang (mis. fuzzing).
+
+### `sandbox_network`
+- `egress_allowlist`: daftar host/CIDR yang boleh diakses **dari dalam kontainer sandbox**. Ini dicek dua kali: (1) oleh `guardrails.py` sebelum container dijalankan, dan (2) oleh konfigurasi jaringan Docker itu sendiri (defense in depth — jangan andalkan satu lapis saja).
+- `deny_host_network: true`: **wajib** divalidasi oleh `guardrails.py` bahwa konfigurasi Docker aktual (lihat `docker-compose.yml` & `sandbox_env/Dockerfile`) memang mengisolasi sandbox dari jaringan host/orchestrator — bukan cuma asumsi.
+
+### `escalation`
+Dipakai saat circuit breaker trip (lihat `state-contract.md` §2). `pause_and_notify` berarti Intent terkait di-set `BLOCKED` dan sistem **tidak** mencoba "menyelesaikan sendiri" — selalu eskalasi ke manusia untuk kasus ini.
+
+## 3. Urutan Evaluasi di `guardrails.py`
+
+Urutan ini **wajib** diikuti persis — membalik urutan ini (misalnya cek `allowed` sebelum `denied`) adalah bug keamanan:
+
+```
+1. Validasi engagement masih dalam rentang start_date–end_date
+       │ tidak? → tolak semua, hentikan run
+       ▼
+2. Cek target terhadap targets.denied
+       │ cocok? → SCOPE_REJECTED, Intent → BLOCKED
+       ▼
+3. Cek target terhadap targets.allowed
+       │ tidak cocok? → SCOPE_REJECTED, Intent → BLOCKED
+       ▼
+4. Cek jenis aksi terhadap actions.denied
+       │ cocok? → SCOPE_REJECTED, Intent → BLOCKED
+       ▼
+5. Cek jenis aksi terhadap actions.allowed
+       │ tidak cocok? → SCOPE_REJECTED, Intent → BLOCKED
+       ▼
+6. Cek rate_limits (lempar ke rate limiter, bukan menolak keras)
+       ▼
+7. Validasi konfigurasi Docker aktual cocok dengan sandbox_network
+       │ tidak cocok? → tolak eksekusi, log error konfigurasi
+       ▼
+8. Lolos semua → serahkan ke sandbox_manager.py untuk eksekusi
+```
+
+## 4. Checklist Validasi `scope.yaml` Saat Startup
+
+`main.py` wajib menolak start (bukan hanya warning) jika:
+
+- [ ] File `config/scope.yaml` tidak ditemukan atau tidak valid secara skema (field wajib hilang)
+- [ ] `authorization_ref` menunjuk ke file yang tidak ada
+- [ ] Tanggal saat ini di luar rentang `start_date`–`end_date`
+- [ ] `targets.allowed` kosong (tidak ada target = tidak ada yang bisa dikerjakan, juga indikasi file belum diisi dengan benar)
+- [ ] `sandbox_network.deny_host_network` bukan `true` (default harus aman; harus eksplisit kalau mau dilonggarkan, dan pelonggaran ini sebaiknya butuh konfirmasi manual terpisah, bukan sekadar nilai di YAML)
