@@ -1,0 +1,137 @@
+"""SQLite persistence for canonical state and both graph structures."""
+
+import json
+import sqlite3
+from dataclasses import asdict
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from src.agents.state import ActionLog, Finding, Intent
+
+
+def _json_default(value: Any) -> str:
+    """Serialize enum and datetime values stored in JSON columns."""
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, datetime):
+        return value.isoformat()
+    raise TypeError(f"Cannot serialize {type(value).__name__}")
+
+
+class SQLiteStorage:
+    """Small SQLite repository used as durable storage for graph data."""
+
+    def __init__(self, database: str | Path = "artex_memory.sqlite3") -> None:
+        """Open the database and create its schema if needed."""
+        self.database = str(database)
+        if self.database != ":memory:":
+            Path(self.database).parent.mkdir(parents=True, exist_ok=True)
+        self.connection = sqlite3.connect(self.database)
+        self.connection.row_factory = sqlite3.Row
+        self.connection.execute("PRAGMA foreign_keys = ON")
+        self._initialize()
+
+    def _initialize(self) -> None:
+        """Create relational tables and indexes idempotently."""
+        self.connection.executescript("""
+            CREATE TABLE IF NOT EXISTS intents (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS action_logs (id TEXT PRIMARY KEY, intent_id TEXT NOT NULL, data TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS action_logs_intent_idx ON action_logs(intent_id);
+            CREATE TABLE IF NOT EXISTS findings (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS findings_asset_idx ON findings(asset_id);
+            CREATE TABLE IF NOT EXISTS assets (id TEXT PRIMARY KEY, node_type TEXT NOT NULL, value TEXT NOT NULL, metadata TEXT NOT NULL);
+            CREATE UNIQUE INDEX IF NOT EXISTS assets_identity_idx ON assets(node_type, value);
+            CREATE TABLE IF NOT EXISTS asset_edges (source TEXT NOT NULL, target TEXT NOT NULL, relation TEXT NOT NULL, metadata TEXT NOT NULL, PRIMARY KEY(source, target, relation));
+        """)
+        self.connection.commit()
+
+    @staticmethod
+    def _payload(value: Any) -> str:
+        """Convert a dataclass instance to JSON."""
+        return json.dumps(asdict(value), default=_json_default, ensure_ascii=False)
+
+    @staticmethod
+    def _decode(value: str) -> dict[str, Any]:
+        """Decode a JSON payload from SQLite."""
+        return json.loads(value)
+
+    def save_intent(self, intent: Intent) -> None:
+        """Insert or replace an Intent."""
+        self.connection.execute("INSERT OR REPLACE INTO intents VALUES (?, ?)", (intent.id, self._payload(intent)))
+        self.connection.commit()
+
+    def get_intent(self, intent_id: str) -> dict[str, Any] | None:
+        """Return a stored Intent payload, or None when absent."""
+        row = self.connection.execute("SELECT data FROM intents WHERE id=?", (intent_id,)).fetchone()
+        return self._decode(row[0]) if row else None
+
+    def save_action_log(self, action_log: ActionLog) -> None:
+        """Insert or replace an ActionLog."""
+        self.connection.execute("INSERT OR REPLACE INTO action_logs VALUES (?, ?, ?)",
+                                (action_log.id, action_log.intent_id, self._payload(action_log)))
+        self.connection.commit()
+
+    def get_action_log(self, action_log_id: str) -> dict[str, Any] | None:
+        """Return an ActionLog payload, or None when absent."""
+        row = self.connection.execute("SELECT data FROM action_logs WHERE id=?", (action_log_id,)).fetchone()
+        return self._decode(row[0]) if row else None
+
+    def list_action_logs(self, intent_id: str | None = None) -> list[dict[str, Any]]:
+        """Return action logs ordered by execution timestamp and id."""
+        query = "SELECT data FROM action_logs"
+        params: tuple[Any, ...] = ()
+        if intent_id is not None:
+            query += " WHERE intent_id=?"
+            params = (intent_id,)
+        query += " ORDER BY rowid"
+        return [self._decode(row[0]) for row in self.connection.execute(query, params)]
+
+    def save_finding(self, finding: Finding) -> None:
+        """Insert or replace a Finding."""
+        self.connection.execute("INSERT OR REPLACE INTO findings VALUES (?, ?, ?)",
+                                (finding.id, finding.asset_id, self._payload(finding)))
+        self.connection.commit()
+
+    def list_findings(self, asset_id: str | None = None) -> list[dict[str, Any]]:
+        """Return findings, optionally filtered by asset id."""
+        if asset_id is None:
+            rows = self.connection.execute("SELECT data FROM findings ORDER BY rowid")
+        else:
+            rows = self.connection.execute("SELECT data FROM findings WHERE asset_id=? ORDER BY rowid", (asset_id,))
+        return [self._decode(row[0]) for row in rows]
+
+    def upsert_asset(self, asset_id: str, node_type: str, value: str, metadata: dict[str, Any]) -> None:
+        """Persist an asset node."""
+        self.connection.execute("INSERT INTO assets VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET node_type=excluded.node_type, value=excluded.value, metadata=excluded.metadata",
+                                (asset_id, node_type, value, json.dumps(metadata, default=_json_default)))
+        self.connection.commit()
+
+    def list_assets(self) -> list[dict[str, Any]]:
+        """Load all asset nodes as dictionaries."""
+        return [{"id": row[0], "node_type": row[1], "value": row[2], "metadata": json.loads(row[3])}
+                for row in self.connection.execute("SELECT id,node_type,value,metadata FROM assets")]
+
+    def upsert_asset_edge(self, source: str, target: str, relation: str, metadata: dict[str, Any] | None = None) -> None:
+        """Persist or update a directed asset relationship."""
+        self.connection.execute("INSERT INTO asset_edges VALUES (?, ?, ?, ?) ON CONFLICT(source,target,relation) DO UPDATE SET metadata=excluded.metadata",
+                                (source, target, relation, json.dumps(metadata or {}, default=_json_default)))
+        self.connection.commit()
+
+    def list_asset_edges(self) -> list[dict[str, Any]]:
+        """Load all persisted asset relationships."""
+        return [{"source": row[0], "target": row[1], "relation": row[2], "metadata": json.loads(row[3])}
+                for row in self.connection.execute("SELECT source,target,relation,metadata FROM asset_edges")]
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection."""
+        self.connection.close()
+
+    def __enter__(self) -> "SQLiteStorage":
+        """Allow storage to be used as a context manager."""
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        """Close storage when leaving a context manager."""
+        self.close()

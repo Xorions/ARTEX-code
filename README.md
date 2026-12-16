@@ -22,9 +22,8 @@ Detail lengkap arsitektur ada di [`docs/architecture.md`](docs/architecture.md).
 ## 2. Struktur Proyek
 
 ```
-artex-codex/
+ARTEX-lite/
 ├── .env.example
-├── CONTEXT.md
 ├── AGENTS.md                    # Panduan untuk AI coding agent (Codex) yang bekerja di repo ini
 ├── pyproject.toml
 ├── docker-compose.yml

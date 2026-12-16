@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "artex-lite"
+version = "0.1.0"
+description = "Authorized security testing orchestration with dual-graph memory"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "langgraph>=0.2.0",
+    "langgraph-codeact>=0.1.0",
+    "pydantic>=2.7.0",
+    "networkx>=3.3",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.2.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]

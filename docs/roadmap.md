@@ -6,15 +6,15 @@ Status per 2026-12-16: desain kontrak data & scope sudah dikunci (lihat `state-c
 - [x] Kunci skema `Intent`, `ActionLog`, `Finding`
 - [x] Kunci skema `scope.yaml` + urutan evaluasi guardrails
 - [x] `README.md`, `AGENTS.md`, `docs/` awal
-- [ ] `pyproject.toml` + dependensi dasar (LangGraph, langgraph-codeact, pydantic, networkx)
-- [ ] `.env.example`
+- [x] `pyproject.toml` + dependensi dasar (LangGraph, langgraph-codeact, pydantic, networkx)
+- [x] `.env.example`
 
 ## Fase 1 — Memory Layer
-- [ ] `src/agents/state.py` — implementasi `Intent`/`ActionLog`/`Finding` sesuai `state-contract.md`
-- [ ] `src/memory/storage.py` — backend SQLite (schema tabel untuk tiap entitas)
-- [ ] `src/memory/asset_graph.py` — wrapper NetworkX di atas storage, load/save dari SQLite
-- [ ] `src/memory/exploration_graph.py` — sama, plus query untuk anti-loop & circuit breaker
-- [ ] Unit test dasar untuk ketiga modul di atas (`tests/`)
+- [x] `src/agents/state.py` — implementasi `Intent`/`ActionLog`/`Finding` sesuai `state-contract.md`
+- [x] `src/memory/storage.py` — backend SQLite (schema tabel untuk tiap entitas)
+- [x] `src/memory/asset_graph.py` — wrapper NetworkX di atas storage, load/save dari SQLite
+- [x] `src/memory/exploration_graph.py` — sama, plus query untuk anti-loop & circuit breaker
+- [x] Unit test dasar untuk ketiga modul di atas (`tests/`)
 
 ## Fase 2 — Guardrails & Harness
 - [ ] `config/scope.yaml` (contoh/template, sesuai `scope-schema.md`)

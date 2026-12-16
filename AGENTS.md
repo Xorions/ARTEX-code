@@ -10,7 +10,7 @@ Sistem autonomous multi-agent untuk **authorized security testing**, dengan pola
 Tidak ada MCP di proyek ini. Tool dipanggil langsung sebagai fungsi Python dari `sandbox_env/tools_sdk/`.
 
 Untuk konteks lengkap, baca **dalam urutan ini**:
-1. `CONTEXT.md` — latar belakang & tujuan proyek
+1. `README.md` — gambaran umum, tech stack, & struktur proyek
 2. `docs/architecture.md` — detail Planner-Worker & Dual-Graph
 3. `docs/state-contract.md` — skema data **wajib diikuti persis**, jangan improvisasi field baru tanpa alasan kuat
 4. `docs/scope-schema.md` — aturan guardrails, **ini prioritas keamanan tertinggi di repo**
