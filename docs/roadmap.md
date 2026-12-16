@@ -1,6 +1,6 @@
 # Roadmap Implementasi
 
-Status per 2026-12-16: Fase 0–2 telah diimplementasikan; desain kontrak data & scope tetap mengacu pada `state-contract.md` dan `scope-schema.md`.
+Status per 2026-12-16: Fase 0–3 telah diimplementasikan; desain kontrak data & scope tetap mengacu pada `state-contract.md` dan `scope-schema.md`.
 
 ## Fase 0 — Fondasi (saat ini)
 - [x] Kunci skema `Intent`, `ActionLog`, `Finding`
@@ -25,10 +25,11 @@ Status per 2026-12-16: Fase 0–2 telah diimplementasikan; desain kontrak data &
 - [x] Test: validasi `denied` selalu menang atas `allowed`, validasi isolasi jaringan
 
 ## Fase 3 — Tools SDK (minimal viable)
-- [ ] `sandbox_env/tools_sdk/recon.py` — mulai dari 1-2 fungsi (mis. `port_scan`, `dns_lookup`) dengan docstring lengkap
-- [ ] `sandbox_env/tools_sdk/web.py` — 1-2 fungsi HTTP request/fuzzing dasar
-- [ ] `sandbox_env/tools_sdk/utils.py` — helper parsing umum
-- [ ] Review docstring: pastikan jelas cukup untuk LLM memanggil tanpa contoh tambahan di prompt
+- [x] `sandbox_env/tools_sdk/recon.py` — fungsi `port_scan`, `dns_lookup` dengan docstring lengkap
+- [x] `sandbox_env/tools_sdk/web.py` — fungsi HTTP read-only `http_probe`, `fetch_headers`
+- [x] `sandbox_env/tools_sdk/utils.py` — helper parsing dan normalisasi input
+- [x] Review docstring: parameter, skema return, dan contoh pemanggilan tiap fungsi tersedia
+- [x] Unit test mocked untuk Tools SDK (`tests/test_tools_sdk.py`)
 
 ## Fase 4 — Agents
 - [ ] `src/prompts/planner_prompt.md`, `src/prompts/worker_prompt.md`

@@ -12,6 +12,7 @@ from src.harness.guardrails import (
     ScopeConfigurationError,
     evaluate_intent,
     load_scope,
+    scope_constraints_snapshot,
     validate_network,
 )
 from src.harness.output_parser import error_signature, parse_execution_result, parse_outputs, truncate_output
@@ -28,6 +29,8 @@ def scope() -> dict:
                                  {"type": "cidr", "value": "192.0.2.0/24"}],
                     "denied": [{"type": "domain", "value": "admin.example.test"}]},
         "actions": {"allowed": ["recon", "scan"], "denied": []},
+        "http_policy": {"allowed_methods": ["GET", "HEAD", "OPTIONS"],
+                        "follow_redirects": True, "max_redirects": 3},
         "rate_limits": {"requests_per_second": 5, "max_concurrent_connections": 10},
         "sandbox_network": {"egress_allowlist": ["*.example.test"], "deny_host_network": True},
         "escalation": {"on_circuit_breaker_trip": "pause_and_notify", "notify_channel": "review"},
@@ -124,6 +127,38 @@ def test_scope_loader_rejects_missing_authorization_ref(tmp_path: Path, scope: d
         load_scope(tmp_path / "scope.yaml", date(2026, 12, 15))
 
 
+@pytest.mark.parametrize("policy", [
+    {"allowed_methods": [], "follow_redirects": True, "max_redirects": 3},
+    {"allowed_methods": ["TRACE"], "follow_redirects": True, "max_redirects": 3},
+    {"allowed_methods": ["GET", "get"], "follow_redirects": True, "max_redirects": 3},
+    {"allowed_methods": ["GET"], "follow_redirects": "yes", "max_redirects": 3},
+    {"allowed_methods": ["GET"], "follow_redirects": True, "max_redirects": 11},
+])
+def test_guardrails_reject_invalid_http_policy(scope: dict, policy: dict) -> None:
+    scope["http_policy"] = policy
+    decision = evaluate(scope)
+    assert not decision.allowed and decision.step == 5
+
+
+def test_guardrails_reject_malformed_intent_http_scope_snapshot(scope: dict) -> None:
+    intent = Intent(target_asset_id="asset", constraints={"http_policy": {"allowed_methods": ["TRACE"]}})
+    decision = evaluate(scope, intent=intent)
+    assert not decision.allowed and decision.step == 5
+
+
+def test_scope_snapshot_is_forwardable_and_cannot_broaden_policy(scope: dict) -> None:
+    constraints = scope_constraints_snapshot(scope)
+    intent = Intent(target_asset_id="asset", constraints=constraints)
+    assert evaluate(scope, intent=intent).allowed
+    broadened = {**constraints, "http_policy": {"allowed_methods": ["DELETE"],
+                "follow_redirects": True, "max_redirects": 3}}
+    decision = evaluate(scope, intent=Intent(target_asset_id="asset", constraints=broadened))
+    assert not decision.allowed and decision.step == 5
+    widened_targets = {**constraints, "targets": {"allowed": [{"type": "domain", "value": "*"}], "denied": []}}
+    decision = evaluate(scope, intent=Intent(target_asset_id="asset", constraints=widened_targets))
+    assert not decision.allowed and decision.step == 5
+
+
 def test_output_is_truncated_to_last_2000_characters() -> None:
     output = "x" * 2100 + "TAIL"
     stdout, stderr = parse_outputs(output, "y" * 2001)
@@ -156,20 +191,29 @@ def test_sandbox_manager_reports_isolated_network_and_builds_restricted_run(monk
     script.write_text("print('ok')", encoding="utf-8")
     manager = SandboxManager()
     observed: dict = {}
+    constraints = {"http_policy": {"allowed_methods": ["GET"], "follow_redirects": False,
+                                   "max_redirects": 0},
+                   "targets": {"allowed": [{"type": "domain", "value": "*.example.test"}], "denied": []}}
 
     def fake_run(command, **kwargs):
         if command[1:3] == ["network", "inspect"]:
             return SimpleNamespace(returncode=0, stdout='[{"Name":"none","Driver":"null"}]', stderr="")
         observed["command"] = command
+        mount = next(arg for arg in command if "dst=/run/artex/scope.json" in arg)
+        source = Path(mount.split("src=", 1)[1].split(",dst=", 1)[0])
+        import json
+        observed["snapshot"] = json.loads(source.read_text(encoding="utf-8"))
         return SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
     monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
     assert manager.network_state().network_mode == "none"
-    result = manager.run_script(script)
+    result = manager.run_script(script, constraints=constraints)
     assert result.returncode == 0
     assert "--network" in observed["command"] and observed["command"][observed["command"].index("--network") + 1] == "none"
     assert "--cap-drop" in observed["command"]
     assert "--read-only" in observed["command"]
+    assert "ARTEX_SCOPE_SNAPSHOT_PATH=/run/artex/scope.json" in observed["command"]
+    assert observed["snapshot"] == constraints
 
 
 def test_sandbox_manager_reports_timeout(monkeypatch, tmp_path: Path) -> None:

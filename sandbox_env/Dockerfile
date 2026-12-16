@@ -8,6 +8,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
+RUN mkdir -p /run/artex && chmod 0555 /run/artex
 COPY tools_sdk/ /opt/tools_sdk/
 ENV PYTHONPATH=/opt
 USER 65534:65534

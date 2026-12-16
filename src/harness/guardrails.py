@@ -2,6 +2,7 @@
 
 import fnmatch
 import ipaddress
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -14,6 +15,36 @@ from src.agents.state import ActionStatus, Intent
 
 class ScopeConfigurationError(ValueError):
     """Raised when scope configuration is missing, malformed or unauthorized."""
+
+
+HTTP_METHODS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
+
+
+def validate_http_policy(policy: Any) -> dict[str, Any]:
+    """Validate and normalize the HTTP method and redirect policy."""
+    if not isinstance(policy, dict):
+        raise ScopeConfigurationError("http_policy must be a mapping")
+    methods = policy.get("allowed_methods")
+    if not isinstance(methods, list) or not methods or any(not isinstance(method, str) for method in methods):
+        raise ScopeConfigurationError("http_policy.allowed_methods must be a non-empty list")
+    normalized_methods = [method.upper() for method in methods]
+    if len(set(normalized_methods)) != len(normalized_methods) or not set(normalized_methods).issubset(HTTP_METHODS):
+        raise ScopeConfigurationError("http_policy.allowed_methods contains duplicates or unsupported methods")
+    follow = policy.get("follow_redirects")
+    redirects = policy.get("max_redirects")
+    if not isinstance(follow, bool):
+        raise ScopeConfigurationError("http_policy.follow_redirects must be a boolean")
+    if not isinstance(redirects, int) or isinstance(redirects, bool) or not 0 <= redirects <= 10:
+        raise ScopeConfigurationError("http_policy.max_redirects must be an integer from 0 to 10")
+    return {"allowed_methods": normalized_methods, "follow_redirects": follow,
+            "max_redirects": redirects}
+
+
+def scope_constraints_snapshot(scope: dict[str, Any]) -> dict[str, Any]:
+    """Return only the scope rules required by tools running in the sandbox."""
+    return {"http_policy": validate_http_policy(scope.get("http_policy")),
+            "targets": {"allowed": deepcopy(scope["targets"]["allowed"]),
+                        "denied": deepcopy(scope["targets"]["denied"])}}
 
 
 @dataclass(frozen=True)
@@ -79,7 +110,7 @@ def _validate_scope_shape(scope: Any) -> None:
     """Reject missing, mistyped or malformed required scope fields."""
     if not isinstance(scope, dict) or scope.get("version") != 1:
         raise ScopeConfigurationError("scope must be a mapping with version: 1")
-    required = {"engagement", "targets", "actions", "rate_limits", "sandbox_network", "escalation"}
+    required = {"engagement", "targets", "actions", "rate_limits", "sandbox_network", "escalation", "http_policy"}
     if not required.issubset(scope):
         raise ScopeConfigurationError(f"Missing scope sections: {sorted(required - set(scope))}")
     engagement = scope["engagement"]
@@ -110,6 +141,7 @@ def _validate_scope_shape(scope: Any) -> None:
         raise ScopeConfigurationError("sandbox_network.egress_allowlist must be a list")
     if not isinstance(scope["escalation"], dict):
         raise ScopeConfigurationError("escalation must be a mapping")
+    validate_http_policy(scope["http_policy"])
 
 
 def _target_matches(target: str, rule: dict[str, str]) -> bool:
@@ -175,6 +207,30 @@ def evaluate_intent(
         return GuardrailDecision(False, 4, "Action matches actions.denied", ActionStatus.SCOPE_REJECTED)
     if action not in scope["actions"]["allowed"]:
         return GuardrailDecision(False, 5, "Action is not listed in actions.allowed", ActionStatus.SCOPE_REJECTED)
+    try:
+        validate_http_policy(scope["http_policy"])
+        if "http_policy" in intent.constraints:
+            snapshot_policy = validate_http_policy(intent.constraints["http_policy"])
+            live_policy = validate_http_policy(scope["http_policy"])
+            if not set(snapshot_policy["allowed_methods"]).issubset(live_policy["allowed_methods"]):
+                raise ScopeConfigurationError("Intent snapshot enables HTTP methods outside current policy")
+            if snapshot_policy["follow_redirects"] and not live_policy["follow_redirects"]:
+                raise ScopeConfigurationError("Intent snapshot enables redirects outside current policy")
+            if snapshot_policy["max_redirects"] > live_policy["max_redirects"]:
+                raise ScopeConfigurationError("Intent snapshot exceeds current max_redirects")
+        if "targets" in intent.constraints:
+            snapshot_targets = intent.constraints["targets"]
+            if (not isinstance(snapshot_targets, dict)
+                    or not isinstance(snapshot_targets.get("allowed"), list)
+                    or not isinstance(snapshot_targets.get("denied"), list)):
+                raise ScopeConfigurationError("Intent target scope snapshot is malformed")
+            live_targets = scope["targets"]
+            if snapshot_targets["allowed"] != live_targets["allowed"]:
+                raise ScopeConfigurationError("Intent target snapshot may not broaden or replace targets.allowed")
+            if not set(map(repr, live_targets["denied"])).issubset(set(map(repr, snapshot_targets["denied"]))):
+                raise ScopeConfigurationError("Intent target snapshot may not remove targets.denied rules")
+    except ScopeConfigurationError as exc:
+        return GuardrailDecision(False, 5, f"Invalid HTTP/scope constraints: {exc}", ActionStatus.SCOPE_REJECTED)
     if rate_limiter is not None:
         rate_limiter(scope["rate_limits"])
     valid, reason = validate_network(scope, actual_network)

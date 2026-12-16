@@ -39,6 +39,11 @@ actions:
     - data_exfiltration
     - credential_bruteforce_live
 
+http_policy:
+  allowed_methods: [GET, HEAD, OPTIONS]
+  follow_redirects: true
+  max_redirects: 3
+
 rate_limits:
   requests_per_second: 5
   max_concurrent_connections: 10
@@ -70,6 +75,13 @@ Granular per jenis aksi, selaras dengan `IntentType` di `state-contract.md`, plu
 
 ### `rate_limits`
 Dicek di guardrails sebelum eksekusi skrip; juga diteruskan sebagai parameter ke fungsi-fungsi di `tools_sdk` yang melakukan request berulang (mis. fuzzing).
+
+### `http_policy`
+- `allowed_methods`: daftar metode HTTP yang boleh dipakai SDK, dipilih dari `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, dan `OPTIONS`. Template hanya mengaktifkan metode aman `GET`, `HEAD`, dan `OPTIONS`; metode lain mengubah state server dan hanya boleh ditambahkan setelah diotorisasi secara eksplisit.
+- `follow_redirects`: boolean yang mengizinkan SDK mengikuti redirect. Setiap hop tetap harus cocok dengan scope target dan tidak boleh mengarah ke alamat private/loopback.
+- `max_redirects`: integer `0`–`10` untuk batas hop. `0` berarti tidak ada redirect yang diikuti.
+
+Ketiganya divalidasi saat scope dimuat. Snapshot `http_policy` bersama `targets.allowed`/`targets.denied` pada `Intent.constraints` diteruskan oleh `sandbox_manager.py` ke sandbox. Worker SDK menolak request bila snapshot tidak tersedia, metode tidak diizinkan, atau URL redirect melanggar scope.
 
 ### `sandbox_network`
 - `egress_allowlist`: daftar host/CIDR yang boleh diakses **dari dalam kontainer sandbox**. Ini dicek dua kali: (1) oleh `guardrails.py` sebelum container dijalankan, dan (2) oleh konfigurasi jaringan Docker itu sendiri (defense in depth — jangan andalkan satu lapis saja).
@@ -115,3 +127,4 @@ Urutan ini **wajib** diikuti persis — membalik urutan ini (misalnya cek `allow
 - [ ] Tanggal saat ini di luar rentang `start_date`–`end_date`
 - [ ] `targets.allowed` kosong (tidak ada target = tidak ada yang bisa dikerjakan, juga indikasi file belum diisi dengan benar)
 - [ ] `sandbox_network.deny_host_network` bukan `true` (default harus aman; harus eksplisit kalau mau dilonggarkan, dan pelonggaran ini sebaiknya butuh konfirmasi manual terpisah, bukan sekadar nilai di YAML)
+- [ ] `http_policy` hilang/tidak valid (metode harus dari allowlist SDK, redirect boolean, batas redirect 0–10)

@@ -18,6 +18,13 @@ actions:
   allowed: [recon, scan, fuzz, enum, exploit_check]
   denied: [exploit_execute, dos, data_exfiltration, credential_bruteforce_live]
 
+# Read-only methods enabled by default. Add state-changing methods only when
+# they are explicitly authorized for this engagement.
+http_policy:
+  allowed_methods: [GET, HEAD, OPTIONS]
+  follow_redirects: true
+  max_redirects: 3
+
 rate_limits:
   requests_per_second: 5
   max_concurrent_connections: 10
