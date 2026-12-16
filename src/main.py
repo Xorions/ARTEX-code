@@ -15,6 +15,7 @@ from src.harness.sandbox_manager import SandboxManager
 from src.memory.asset_graph import AssetGraph
 from src.memory.exploration_graph import ExplorationGraph
 from src.memory.storage import SQLiteStorage
+from src.reporting.report_generator import export_report
 
 LOGGER = logging.getLogger("artex_lite")
 
@@ -77,6 +78,7 @@ def run_application(
     *,
     dry_run: bool = False,
     max_iterations: int | None = None,
+    export_report_path: str | Path | None = None,
     llm_factory: Callable[[Settings, str], Any] = create_chat_model,
     workflow_builder: Callable[..., Any] = build_workflow,
     storage_factory: Callable[..., SQLiteStorage] = SQLiteStorage,
@@ -125,6 +127,8 @@ def run_application(
         LOGGER.info("Validated scope and initialized %d seed target(s)", len(seed_ids))
 
         if dry_run:
+            if export_report_path is not None:
+                export_report(asset_graph, exploration_graph, storage, export_report_path)
             LOGGER.info("Dry run complete; LLM and sandbox were not initialized")
             return 0
 
@@ -148,6 +152,9 @@ def run_application(
             LOGGER.info("Cycle %d/%d completed with %d Intent(s)", cycle, iteration_limit, len(intents))
             if not intents:
                 break
+        if export_report_path is not None:
+            markdown_path, json_path = export_report(asset_graph, exploration_graph, storage, export_report_path)
+            LOGGER.info("Exported reports to %s and %s", markdown_path, json_path)
         return 0
     except Exception:
         LOGGER.exception("Orchestration failed")
@@ -165,6 +172,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-iterations", type=int, help="maximum Planner/Worker cycles")
     parser.add_argument("--dry-run", action="store_true",
                         help="validate scope and create seed nodes without LLM or sandbox work")
+    parser.add_argument("--export-report", nargs="?", const="reports/artex-report",
+                        metavar="BASE_PATH", help="export Markdown and JSON reports (optional base path)")
     parser.add_argument("--verbose", action="store_true", help="enable informational logs")
     return parser
 
@@ -185,7 +194,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.database:
         settings = _settings_override(settings, database_path=args.database)
     return run_application(settings, dry_run=args.dry_run,
-                           max_iterations=args.max_iterations)
+                           max_iterations=args.max_iterations,
+                           export_report_path=args.export_report)
 
 
 def _settings_override(settings: Settings, **updates: Any) -> Settings:

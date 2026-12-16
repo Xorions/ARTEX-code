@@ -36,3 +36,16 @@ services:
     user: "65534:65534"
     command: ["python", "-c", "print('ARTEX-Lite isolated sandbox image ready')"]
     restart: "no"
+
+  # Opt-in local target. Start with `docker compose --profile lab up -d juice-shop`.
+  # It has no published ports and is attached only to an internal Docker network.
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    profiles: [lab]
+    networks: [artex-lab]
+    restart: unless-stopped
+
+networks:
+  artex-lab:
+    name: artex-lab
+    internal: true

@@ -1,6 +1,6 @@
 # Roadmap Implementasi
 
-Status per 2026-12-17: Fase 0–5 telah diimplementasikan; desain kontrak data & scope tetap mengacu pada `state-contract.md` dan `scope-schema.md`.
+Status per 2026-12-17: Fase 0–6 telah diimplementasikan; desain kontrak data & scope tetap mengacu pada `state-contract.md` dan `scope-schema.md`.
 
 ## Fase 0 — Fondasi (saat ini)
 - [x] Kunci skema `Intent`, `ActionLog`, `Finding`
@@ -45,9 +45,10 @@ Status per 2026-12-17: Fase 0–5 telah diimplementasikan; desain kontrak data &
 - [x] `tests/test_main.py` — startup fail-closed, authorization/date/network, Seed Node, settings, dan dry-run
 
 ## Fase 6 — End-to-End & Hardening
-- [ ] Uji coba end-to-end terhadap target uji lokal (mis. DVWA/Juice Shop di Docker, bukan target eksternal)
-- [ ] Review ulang semua jalur guardrails dengan skenario adversarial (coba "jailbreak" scope lewat prompt injection di hasil scan)
-- [ ] Dokumentasi laporan hasil (export Finding ke format laporan)
+- [x] Uji coba end-to-end terhadap target uji lokal (mis. DVWA/Juice Shop di Docker, bukan target eksternal)
+- [x] Review ulang semua jalur guardrails dengan skenario adversarial (coba "jailbreak" scope lewat prompt injection di hasil scan)
+- [x] Dokumentasi laporan hasil (export Finding ke format laporan Markdown & JSON)
+- [x] Lab Docker internal tervalidasi; mode default tetap `network none` dan `deny_host_network: true`
 
 ---
 

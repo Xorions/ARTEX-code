@@ -1,6 +1,7 @@
 """Scope-checked Code Mode worker with retries and evidence-backed findings."""
 
 import hashlib
+import ast
 import importlib
 import inspect
 import json
@@ -10,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from src.agents.state import (
     ActionLog,
@@ -21,6 +23,7 @@ from src.agents.state import (
     IntentStatus,
 )
 from src.harness.guardrails import evaluate_intent, scope_constraints_snapshot
+from src.harness.guardrails import _target_matches
 from src.harness.output_parser import error_signature, parse_outputs
 from src.memory.asset_graph import AssetGraph
 from src.memory.exploration_graph import ExplorationGraph
@@ -81,7 +84,9 @@ class Worker:
             return result
         if not intent.constraints:
             intent.constraints = scope_constraints_snapshot(self.scope)
-        if not isinstance(intent.constraints.get("http_policy"), dict) or not isinstance(intent.constraints.get("targets"), dict):
+        if (not isinstance(intent.constraints.get("http_policy"), dict)
+                or not isinstance(intent.constraints.get("targets"), dict)
+                or not isinstance(intent.constraints.get("sandbox_network"), dict)):
             intent.status = IntentStatus.BLOCKED
             result.reason = "Intent is missing its HTTP policy or target scope snapshot"
             self._save_intent(intent)
@@ -121,9 +126,23 @@ class Worker:
                 result.reason = "Identical script was already run for this target asset"
                 self._save_intent(intent)
                 return result
+            try:
+                self._validate_script(script, intent)
+            except ValueError as exc:
+                log = ActionLog(intent_id=intent.id, script_hash=script_hash,
+                                tools_used=self._tools_in_script(script),
+                                status=ActionStatus.SCOPE_REJECTED,
+                                error_signature="WorkerPolicyViolation:worker_script",
+                                stderr_truncated=str(exc)[-self.max_output_chars:],
+                                attempt_number=attempt)
+                self._record_action(result, log)
+                intent.status = IntentStatus.BLOCKED
+                result.reason = str(exc)
+                self._save_intent(intent)
+                return result
             tools_used = self._tools_in_script(script)
             try:
-                actual_network = self.sandbox_manager.network_state()
+                actual_network = self.sandbox_manager.network_state(intent.constraints["sandbox_network"])
             except Exception as exc:
                 log = ActionLog(intent_id=intent.id, script_hash=script_hash, tools_used=tools_used,
                                 status=ActionStatus.ERROR,
@@ -252,6 +271,58 @@ class Worker:
                     if qualified not in used:
                         used.append(qualified)
         return used
+
+    def _validate_script(self, script: str, intent: Intent) -> None:
+        """Reject generated code that can bypass the SDK's target/method policy."""
+        try:
+            tree = ast.parse(script)
+        except SyntaxError as exc:
+            raise ValueError(f"Generated script has invalid Python syntax: {exc.msg}") from exc
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name != "json" and not alias.name.startswith("tools_sdk"):
+                        raise ValueError(f"Generated script may not import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                if module != "json" and not module.startswith("tools_sdk"):
+                    raise ValueError(f"Generated script may not import from {module or 'relative modules'}")
+            elif isinstance(node, ast.Name) and node.id in {
+                "__builtins__", "__import__", "eval", "exec", "compile", "open", "input",
+                "getattr", "globals", "locals", "vars",
+            }:
+                raise ValueError(f"Generated script uses blocked Python capability {node.id}")
+            elif isinstance(node, ast.Attribute) and node.attr.startswith("__"):
+                raise ValueError("Generated script may not use Python dunder attributes")
+            elif isinstance(node, ast.Call) and self._call_name(node.func) == "http_request":
+                method_node = next((keyword.value for keyword in node.keywords if keyword.arg == "method"), None)
+                if method_node is None and len(node.args) > 1:
+                    method_node = node.args[1]
+                method = method_node.value.upper() if isinstance(method_node, ast.Constant) and isinstance(method_node.value, str) else "GET"
+                policy = intent.constraints.get("http_policy", {})
+                if method not in {str(value).upper() for value in policy.get("allowed_methods", [])}:
+                    raise ValueError(f"HTTP method {method} is outside Intent http_policy")
+                url_node = node.args[0] if node.args else None
+                if isinstance(url_node, ast.Constant) and isinstance(url_node.value, str):
+                    try:
+                        hostname = urlsplit(url_node.value).hostname
+                    except ValueError as exc:
+                        raise ValueError("Generated HTTP URL is malformed") from exc
+                    targets = intent.constraints.get("targets", {})
+                    if hostname and (
+                        any(_target_matches(hostname, rule) for rule in targets.get("denied", []))
+                        or not any(_target_matches(hostname, rule) for rule in targets.get("allowed", []))
+                    ):
+                        raise ValueError("Generated HTTP target is denied or outside Intent scope")
+
+    @staticmethod
+    def _call_name(function: ast.expr) -> str:
+        """Return a direct function name from an AST call expression."""
+        if isinstance(function, ast.Name):
+            return function.id
+        if isinstance(function, ast.Attribute):
+            return function.attr
+        return ""
 
     @staticmethod
     def _execution_fields(execution: Any) -> tuple[str, str, int, bool, int]:

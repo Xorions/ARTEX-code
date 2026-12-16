@@ -7,7 +7,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-from src.harness.guardrails import DockerNetworkState, validate_http_policy
+from src.harness.guardrails import (
+    DockerNetworkState,
+    validate_http_policy,
+    validate_sandbox_network_policy,
+    validate_network,
+)
 from src.harness.output_parser import parse_outputs
 
 
@@ -39,21 +44,68 @@ class SandboxManager:
         self.cpu_limit = cpu_limit
         self.max_output_chars = max_output_chars
 
-    def network_state(self) -> DockerNetworkState:
-        """Inspect Docker's built-in null network and report its observed controls."""
-        completed = subprocess.run([self.docker_binary, "network", "inspect", "none"],
+    def network_state(self, network_policy: dict[str, Any] | None = None) -> DockerNetworkState:
+        """Inspect and validate either Docker's null network or the internal lab.
+
+        Lab networks must use Docker's internal bridge mode and may contain only
+        the explicitly named Compose target services plus ARTEX sandbox workers.
+        """
+        policy = validate_sandbox_network_policy(network_policy or {
+            "mode": "none", "deny_host_network": True, "egress_allowlist": []})
+        if policy["mode"] == "none":
+            completed = subprocess.run([self.docker_binary, "network", "inspect", "none"],
+                                   capture_output=True, text=True, timeout=10, check=False)
+            if completed.returncode != 0:
+                raise RuntimeError("Unable to inspect Docker's none network")
+            try:
+                networks = json.loads(completed.stdout)
+                network = networks[0]
+            except (json.JSONDecodeError, IndexError, TypeError) as exc:
+                raise RuntimeError("Docker returned an invalid none-network inspection") from exc
+            if network.get("Name") != "none" or network.get("Driver") != "null":
+                raise RuntimeError("Docker none network is not the isolated null network")
+            return DockerNetworkState(network_mode="none", deny_host_network=True,
+                                      egress_allowlist=(), policy_enforced=True)
+
+        network_name = policy["lab_network_name"]
+        completed = subprocess.run([self.docker_binary, "network", "inspect", network_name],
                                    capture_output=True, text=True, timeout=10, check=False)
         if completed.returncode != 0:
-            raise RuntimeError("Unable to inspect Docker's none network")
+            raise RuntimeError("Unable to inspect configured Docker lab network")
         try:
-            networks = json.loads(completed.stdout)
-            network = networks[0]
+            network = json.loads(completed.stdout)[0]
         except (json.JSONDecodeError, IndexError, TypeError) as exc:
-            raise RuntimeError("Docker returned an invalid none-network inspection") from exc
-        if network.get("Name") != "none" or network.get("Driver") != "null":
-            raise RuntimeError("Docker none network is not the isolated null network")
-        return DockerNetworkState(network_mode="none", deny_host_network=True,
-                                  egress_allowlist=(), policy_enforced=True)
+            raise RuntimeError("Docker returned an invalid lab-network inspection") from exc
+        if network.get("Name") != network_name or network.get("Driver") != "bridge" or network.get("Internal") is not True:
+            raise RuntimeError("Lab network must be the configured internal Docker bridge")
+        connected_services: list[str] = []
+        for container_id in (network.get("Containers") or {}):
+            inspect = subprocess.run([self.docker_binary, "inspect", container_id],
+                                     capture_output=True, text=True, timeout=10, check=False)
+            if inspect.returncode != 0:
+                raise RuntimeError("Unable to verify a service attached to the lab network")
+            try:
+                labels = json.loads(inspect.stdout)[0]["Config"]["Labels"] or {}
+            except (json.JSONDecodeError, IndexError, KeyError, TypeError) as exc:
+                raise RuntimeError("Docker returned invalid labels for a lab-network container") from exc
+            service = labels.get("com.docker.compose.service")
+            role = labels.get("artex.role")
+            if service:
+                connected_services.append(service)
+            elif role == "sandbox":
+                connected_services.append("artex-sandbox")
+            else:
+                raise RuntimeError("Unrecognized container attached to the internal lab network")
+        state = DockerNetworkState(
+            network_mode="internal_lab", deny_host_network=True,
+            egress_allowlist=tuple(policy["egress_allowlist"]), policy_enforced=True,
+            internal=True, network_name=network_name,
+            connected_services=tuple(connected_services),
+        )
+        allowed_actual, reason = validate_network({"sandbox_network": policy}, state)
+        if not allowed_actual:
+            raise RuntimeError(reason)
+        return state
 
     def run_script(self, script: str | Path, timeout_seconds: int = 120,
                    extra_args: Sequence[str] = (),
@@ -96,11 +148,21 @@ class SandboxManager:
             if not isinstance(policy, dict) or not isinstance(targets, dict):
                 raise ValueError("constraints must include http_policy and targets mappings")
             validate_http_policy(policy)
+            network_policy = validate_sandbox_network_policy(constraints.get("sandbox_network"))
             if (not isinstance(targets.get("allowed"), list) or not targets["allowed"]
                     or not isinstance(targets.get("denied"), list)):
                 raise ValueError("constraints.targets must contain allowed and denied lists")
+            actual_network = self.network_state(network_policy)
+            permitted, reason = validate_network({"sandbox_network": network_policy}, actual_network)
+            if not permitted:
+                raise ValueError(f"Docker network rejected by scope: {reason}")
+        else:
+            network_policy = {"mode": "none", "deny_host_network": True,
+                              "egress_allowlist": [], "lab_network_name": None,
+                              "lab_target_services": []}
 
-        command = [self.docker_binary, "run", "--rm", "-i", "--network", "none",
+        docker_network = "none" if network_policy["mode"] == "none" else network_policy["lab_network_name"]
+        command = [self.docker_binary, "run", "--rm", "-i", "--network", docker_network,
                    "--memory", self.memory_limit, "--cpus", self.cpu_limit,
                    "--pids-limit", "128", "--read-only", "--cap-drop", "ALL",
                    "--security-opt", "no-new-privileges", "--user", "65534:65534",
@@ -108,6 +170,8 @@ class SandboxManager:
         if constraints is not None:
             snapshot = json.dumps(constraints, separators=(",", ":"), ensure_ascii=True)
             command.extend(["--env", f"ARTEX_SCOPE_SNAPSHOT={snapshot}"])
+        if network_policy["mode"] == "internal_lab":
+            command.extend(["--label", "artex.role=sandbox"])
         command.extend([self.image, "python", "-", *extra_args])
         started = time.monotonic()
         try:

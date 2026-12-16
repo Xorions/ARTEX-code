@@ -30,8 +30,13 @@ rate_limits:
   max_concurrent_connections: 10
 
 sandbox_network:
+  mode: none
   egress_allowlist: []
   deny_host_network: true
+  # Explicit local-lab opt-in example (also configure targets.allowed):
+  # mode: internal_lab
+  # lab_network_name: artex-lab
+  # lab_target_services: [juice-shop]
 
 escalation:
   on_circuit_breaker_trip: pause_and_notify

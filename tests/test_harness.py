@@ -99,8 +99,21 @@ def test_invalid_network_configuration_is_rejected(scope: dict) -> None:
         assert not valid
 
 
-def test_enforced_scoped_network_and_deny_all_network_are_accepted(scope: dict) -> None:
-    assert validate_network(scope, DockerNetworkState("bridge", True, ("*.example.test",), True))[0]
+def test_enforced_internal_lab_network_and_deny_all_network_are_accepted(scope: dict) -> None:
+    scope["sandbox_network"].update({"mode": "internal_lab", "lab_network_name": "artex-lab",
+                                     "lab_target_services": ["juice-shop"]})
+    state = DockerNetworkState("internal_lab", True, (), True, True, "artex-lab",
+                               ("juice-shop", "artex-sandbox"))
+    assert validate_network(scope, state)[0]
+    assert not validate_network(scope, DockerNetworkState("bridge", True, (), True))[0]
+    assert not validate_network(scope, DockerNetworkState("internal_lab", True, (), True,
+                                                           False, "artex-lab",
+                                                           ("juice-shop",)))[0]
+    assert not validate_network(scope, DockerNetworkState("internal_lab", True, (), True,
+                                                           True, "artex-lab",
+                                                           ("juice-shop", "unlisted-service")))[0]
+    scope["sandbox_network"].update({"mode": "none", "lab_network_name": None,
+                                     "lab_target_services": []})
     assert validate_network(scope, DockerNetworkState("none", True, (), True))[0]
 
 
@@ -194,7 +207,9 @@ def test_sandbox_manager_reports_isolated_network_and_builds_restricted_run(monk
     observed: dict = {}
     constraints = {"http_policy": {"allowed_methods": ["GET"], "follow_redirects": False,
                                    "max_redirects": 0},
-                   "targets": {"allowed": [{"type": "domain", "value": "*.example.test"}], "denied": []}}
+                   "targets": {"allowed": [{"type": "domain", "value": "*.example.test"}], "denied": []},
+                   "sandbox_network": {"mode": "none", "deny_host_network": True,
+                                       "egress_allowlist": []}}
 
     def fake_run(command, **kwargs):
         if command[1:3] == ["network", "inspect"]:
@@ -230,3 +245,39 @@ def test_sandbox_manager_reports_timeout(monkeypatch, tmp_path: Path) -> None:
     assert result.timed_out
     assert result.returncode == -1
     assert result.stdout == "partial"
+
+
+def test_sandbox_manager_inspects_internal_lab_before_launch(monkeypatch, tmp_path: Path) -> None:
+    import json as json_module
+
+    script = tmp_path / "worker.py"
+    script.write_text("print('lab')", encoding="utf-8")
+    observed: list[list[str]] = []
+    policy = {"mode": "internal_lab", "deny_host_network": True, "egress_allowlist": [],
+              "lab_network_name": "artex-lab", "lab_target_services": ["juice-shop"]}
+
+    def fake_run(command, **kwargs):
+        observed.append(command)
+        if command[1:3] == ["network", "inspect"]:
+            return SimpleNamespace(returncode=0, stdout=json_module.dumps([{
+                "Name": "artex-lab", "Driver": "bridge", "Internal": True,
+                "Containers": {"target-id": {}}
+            }]), stderr="")
+        if command[1] == "inspect":
+            return SimpleNamespace(returncode=0, stdout=json_module.dumps([{
+                "Config": {"Labels": {"com.docker.compose.service": "juice-shop"}}
+            }]), stderr="")
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    manager = SandboxManager()
+    state = manager.network_state(policy)
+    assert state.internal and state.connected_services == ("juice-shop",)
+    constraints = {"http_policy": {"allowed_methods": ["GET"], "follow_redirects": False,
+                                   "max_redirects": 0},
+                   "targets": {"allowed": [{"type": "domain", "value": "juice-shop"}], "denied": []},
+                   "sandbox_network": policy}
+    manager.run_script(script, constraints=constraints)
+    launch = observed[-1]
+    assert launch[launch.index("--network") + 1] == "artex-lab"
+    assert launch[launch.index("--label") + 1] == "artex.role=sandbox"
