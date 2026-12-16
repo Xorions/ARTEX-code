@@ -1,6 +1,6 @@
 # Roadmap Implementasi
 
-Status per 2026-12-16: desain kontrak data & scope sudah dikunci (lihat `state-contract.md`, `scope-schema.md`). Belum ada kode.
+Status per 2026-12-16: Fase 0–2 telah diimplementasikan; desain kontrak data & scope tetap mengacu pada `state-contract.md` dan `scope-schema.md`.
 
 ## Fase 0 — Fondasi (saat ini)
 - [x] Kunci skema `Intent`, `ActionLog`, `Finding`
@@ -17,12 +17,12 @@ Status per 2026-12-16: desain kontrak data & scope sudah dikunci (lihat `state-c
 - [x] Unit test dasar untuk ketiga modul di atas (`tests/`)
 
 ## Fase 2 — Guardrails & Harness
-- [ ] `config/scope.yaml` (contoh/template, sesuai `scope-schema.md`)
-- [ ] `src/harness/guardrails.py` — implementasi urutan evaluasi 8 langkah
-- [ ] `src/harness/output_parser.py` — truncation + `error_signature` rule-based
-- [ ] `src/harness/sandbox_manager.py` — lifecycle Docker container, timeout, network isolation
-- [ ] `sandbox_env/Dockerfile` — image dasar dengan Python + 1-2 CLI tool (mis. `nmap`)
-- [ ] Test: validasi `denied` selalu menang atas `allowed`, validasi isolasi jaringan
+- [x] `config/scope.yaml` (contoh/template, sesuai `scope-schema.md`)
+- [x] `src/harness/guardrails.py` — implementasi urutan evaluasi 8 langkah
+- [x] `src/harness/output_parser.py` — truncation + `error_signature` rule-based
+- [x] `src/harness/sandbox_manager.py` — lifecycle Docker container, timeout, network isolation
+- [x] `sandbox_env/Dockerfile` — image dasar dengan Python + 1-2 CLI tool (mis. `nmap`)
+- [x] Test: validasi `denied` selalu menang atas `allowed`, validasi isolasi jaringan
 
 ## Fase 3 — Tools SDK (minimal viable)
 - [ ] `sandbox_env/tools_sdk/recon.py` — mulai dari 1-2 fungsi (mis. `port_scan`, `dns_lookup`) dengan docstring lengkap

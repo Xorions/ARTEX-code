@@ -1,0 +1,31 @@
+# TEMPLATE ONLY: replace administrative values and targets after authorization.
+version: 1
+
+engagement:
+  name: "replace-with-engagement-name"
+  authorized_by: "replace-with-authorizing-party"
+  authorization_ref: "path/to/authorization-document.pdf"
+  start_date: "2026-12-16"
+  end_date: "2026-12-30"
+
+targets:
+  allowed:
+    - type: domain
+      value: "target.example.invalid"
+  denied: []
+
+actions:
+  allowed: [recon, scan, fuzz, enum, exploit_check]
+  denied: [exploit_execute, dos, data_exfiltration, credential_bruteforce_live]
+
+rate_limits:
+  requests_per_second: 5
+  max_concurrent_connections: 10
+
+sandbox_network:
+  egress_allowlist: []
+  deny_host_network: true
+
+escalation:
+  on_circuit_breaker_trip: pause_and_notify
+  notify_channel: human-review

@@ -1,0 +1,187 @@
+"""Unit coverage for scope enforcement, output parsing and sandbox setup."""
+
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from src.agents.state import ActionStatus, Intent, IntentType
+from src.harness.guardrails import (
+    DockerNetworkState,
+    ScopeConfigurationError,
+    evaluate_intent,
+    load_scope,
+    validate_network,
+)
+from src.harness.output_parser import error_signature, parse_execution_result, parse_outputs, truncate_output
+from src.harness.sandbox_manager import SandboxManager
+
+
+@pytest.fixture
+def scope() -> dict:
+    return {
+        "version": 1,
+        "engagement": {"name": "test", "authorized_by": "tester", "authorization_ref": "auth.pdf",
+                       "start_date": "2026-12-01", "end_date": "2026-12-31"},
+        "targets": {"allowed": [{"type": "domain", "value": "*.example.test"},
+                                 {"type": "cidr", "value": "192.0.2.0/24"}],
+                    "denied": [{"type": "domain", "value": "admin.example.test"}]},
+        "actions": {"allowed": ["recon", "scan"], "denied": []},
+        "rate_limits": {"requests_per_second": 5, "max_concurrent_connections": 10},
+        "sandbox_network": {"egress_allowlist": ["*.example.test"], "deny_host_network": True},
+        "escalation": {"on_circuit_breaker_trip": "pause_and_notify", "notify_channel": "review"},
+    }
+
+
+@pytest.fixture
+def isolated_network() -> DockerNetworkState:
+    return DockerNetworkState("none", True, (), True)
+
+
+def evaluate(scope: dict, intent: Intent | None = None, target: str = "api.example.test", **kwargs):
+    return evaluate_intent(intent or Intent(target_asset_id="asset"), target, scope,
+                           kwargs.pop("network", DockerNetworkState("none", True, (), True)), **kwargs)
+
+
+def test_target_denied_always_wins_even_when_allowed(scope: dict, isolated_network: DockerNetworkState) -> None:
+    # Make the denied domain also match a broad allowed wildcard.
+    decision = evaluate(scope, target="admin.example.test", network=isolated_network)
+    assert not decision.allowed
+    assert decision.step == 2
+    assert decision.action_status is ActionStatus.SCOPE_REJECTED
+
+
+def test_action_denied_always_wins_even_when_allowed(scope: dict, isolated_network: DockerNetworkState) -> None:
+    scope["actions"]["denied"] = ["recon"]
+    decision = evaluate(scope, network=isolated_network)
+    assert not decision.allowed
+    assert decision.step == 4
+
+
+def test_target_matching_supports_wildcard_and_cidr(scope: dict, isolated_network: DockerNetworkState) -> None:
+    assert evaluate(scope, target="192.0.2.13", network=isolated_network).allowed
+    assert not evaluate(scope, target="198.51.100.2", network=isolated_network).allowed
+
+
+def test_evaluation_uses_required_eight_step_sequence(scope: dict, isolated_network: DockerNetworkState) -> None:
+    calls: list[dict] = []
+    decision = evaluate(scope, network=isolated_network, rate_limiter=calls.append)
+    assert decision.allowed and decision.step == 8
+    assert calls == [scope["rate_limits"]]
+    assert evaluate(scope, today=date(2027, 1, 1), network=isolated_network).step == 1
+    assert evaluate(scope, target="outside.invalid", network=isolated_network).step == 3
+    scope["actions"]["allowed"] = ["scan"]
+    assert evaluate(scope, network=isolated_network).step == 5
+
+
+def test_rate_limit_runs_before_network_validation(scope: dict) -> None:
+    called: list[bool] = []
+    decision = evaluate(scope, network=None, rate_limiter=lambda _: called.append(True))
+    assert called == [True]
+    assert not decision.allowed and decision.step == 7
+
+
+def test_invalid_network_configuration_is_rejected(scope: dict) -> None:
+    cases = [
+        None,
+        DockerNetworkState("host", True, (), True),
+        DockerNetworkState("bridge", False, ("*.example.test",), True),
+        DockerNetworkState("bridge", True, ("*",), True),
+        DockerNetworkState("bridge", True, ("*.example.test",), False),
+    ]
+    for actual in cases:
+        valid, _ = validate_network(scope, actual)
+        assert not valid
+
+
+def test_enforced_scoped_network_and_deny_all_network_are_accepted(scope: dict) -> None:
+    assert validate_network(scope, DockerNetworkState("bridge", True, ("*.example.test",), True))[0]
+    assert validate_network(scope, DockerNetworkState("none", True, (), True))[0]
+
+
+def test_scope_loader_requires_authorization_dates_and_secure_network(tmp_path: Path, scope: dict) -> None:
+    import yaml
+
+    auth_file = tmp_path / "auth.pdf"
+    auth_file.write_text("authorized", encoding="utf-8")
+    scope["engagement"]["authorization_ref"] = str(auth_file)
+    (tmp_path / "scope.yaml").write_text(yaml.safe_dump(scope), encoding="utf-8")
+    assert load_scope(tmp_path / "scope.yaml", date(2026, 12, 15))["version"] == 1
+    assert load_scope(tmp_path / "scope.yaml", date(2026, 12, 31))["version"] == 1
+    with pytest.raises(ScopeConfigurationError):
+        load_scope(tmp_path / "scope.yaml", date(2027, 1, 1))
+    scope["sandbox_network"]["deny_host_network"] = False
+    (tmp_path / "scope.yaml").write_text(yaml.safe_dump(scope), encoding="utf-8")
+    with pytest.raises(ScopeConfigurationError):
+        load_scope(tmp_path / "scope.yaml", date(2026, 12, 15))
+
+
+def test_scope_loader_rejects_missing_authorization_ref(tmp_path: Path, scope: dict) -> None:
+    import yaml
+    (tmp_path / "scope.yaml").write_text(yaml.safe_dump(scope), encoding="utf-8")
+    with pytest.raises(ScopeConfigurationError):
+        load_scope(tmp_path / "scope.yaml", date(2026, 12, 15))
+
+
+def test_output_is_truncated_to_last_2000_characters() -> None:
+    output = "x" * 2100 + "TAIL"
+    stdout, stderr = parse_outputs(output, "y" * 2001)
+    assert len(stdout) == len(stderr) == 2000
+    assert stdout.endswith("TAIL")
+    assert stderr == "y" * 2000
+    assert truncate_output(None) == ""
+    with pytest.raises(ValueError):
+        truncate_output("a", -1)
+
+
+def test_error_signatures_are_deterministic_and_rule_based() -> None:
+    assert error_signature(TimeoutError(), "web.fetch") == "TimeoutError:web.fetch"
+    assert error_signature("ValueError", "nmap") == "ValueError:nmap"
+    assert error_signature(command="nmap -sV", exit_code=2) == "NmapExitError:2"
+    assert error_signature(stderr="connection timed out", tool_name="nmap") == "ConnectionTimeout:nmap"
+    assert error_signature(stderr="connection refused") == "ConnectionRefused:cli"
+    assert error_signature() is None
+
+
+def test_parse_execution_result_truncates_streams_and_normalizes_cli_error() -> None:
+    parsed = parse_execution_result(SimpleNamespace(stdout="a" * 2100, stderr="bad", returncode=2,
+                                                   args="nmap -sV"))
+    assert len(parsed["stdout_truncated"]) == 2000
+    assert parsed["error_signature"] == "NmapExitError:2"
+
+
+def test_sandbox_manager_reports_isolated_network_and_builds_restricted_run(monkeypatch, tmp_path: Path) -> None:
+    script = tmp_path / "worker.py"
+    script.write_text("print('ok')", encoding="utf-8")
+    manager = SandboxManager()
+    observed: dict = {}
+
+    def fake_run(command, **kwargs):
+        if command[1:3] == ["network", "inspect"]:
+            return SimpleNamespace(returncode=0, stdout='[{"Name":"none","Driver":"null"}]', stderr="")
+        observed["command"] = command
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    assert manager.network_state().network_mode == "none"
+    result = manager.run_script(script)
+    assert result.returncode == 0
+    assert "--network" in observed["command"] and observed["command"][observed["command"].index("--network") + 1] == "none"
+    assert "--cap-drop" in observed["command"]
+    assert "--read-only" in observed["command"]
+
+
+def test_sandbox_manager_reports_timeout(monkeypatch, tmp_path: Path) -> None:
+    import subprocess
+    script = tmp_path / "worker.py"
+    script.write_text("pass", encoding="utf-8")
+
+    def fake_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], 1, output="partial", stderr="timeout")
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    result = SandboxManager().run_script(script)
+    assert result.timed_out
+    assert result.returncode == -1
+    assert result.stdout == "partial"
