@@ -1,0 +1,38 @@
+services:
+  orchestrator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: artex-lite-orchestrator:latest
+    env_file:
+      - .env
+    environment:
+      SCOPE_PATH: /app/config/scope.yaml
+      DATABASE_PATH: /app/workspace/artex_memory.sqlite3
+      SANDBOX_IMAGE: artex-lite-sandbox:latest
+    command: ["python", "-m", "src.main"]
+    volumes:
+      - ./config/scope.yaml:/app/config/scope.yaml:ro
+      - ./docs:/app/docs:ro
+      - ./workspace:/app/workspace
+      # The trusted orchestrator uses Docker to launch one-shot sandbox
+      # containers with --network none and read-only scope snapshots.
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      sandbox-image:
+        condition: service_completed_successfully
+    restart: "no"
+
+  sandbox-image:
+    build:
+      context: ./sandbox_env
+      dockerfile: Dockerfile
+    image: artex-lite-sandbox:latest
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    user: "65534:65534"
+    command: ["python", "-c", "print('ARTEX-Lite isolated sandbox image ready')"]
+    restart: "no"

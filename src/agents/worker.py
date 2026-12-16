@@ -49,6 +49,8 @@ class Worker:
         *,
         worker_id: str = "worker",
         timeout_seconds: int = 120,
+        max_retries: int = 3,
+        max_output_chars: int = 2_000,
         rate_limiter: Any = None,
         prompt_path: str | Path | None = None,
     ) -> None:
@@ -60,6 +62,12 @@ class Worker:
         self.scope = scope
         self.worker_id = worker_id
         self.timeout_seconds = timeout_seconds
+        if not 0 <= max_retries <= 3:
+            raise ValueError("max_retries must be between 0 and 3")
+        if not 1 <= max_output_chars <= 2_000:
+            raise ValueError("max_output_chars must be between 1 and 2000")
+        self.max_retries = max_retries
+        self.max_output_chars = max_output_chars
         self.rate_limiter = rate_limiter
         self.prompt_path = Path(prompt_path) if prompt_path else Path(__file__).parents[1] / "prompts" / "worker_prompt.md"
 
@@ -89,7 +97,7 @@ class Worker:
         target_node = self.asset_graph.get_node(intent.target_asset_id) or {}
         target = str(target_node.get("value", ""))
         retry_context = "None. This is the initial attempt."
-        last_attempt = min(intent.max_retries, 3) + 1
+        last_attempt = min(intent.max_retries, self.max_retries, 3) + 1
 
         first_attempt = intent.retry_count + 1
         if first_attempt > last_attempt:
@@ -150,7 +158,7 @@ class Worker:
                 returncode, timed_out, duration_ms = 1, False, 0
             else:
                 stdout, stderr, returncode, timed_out, duration_ms = self._execution_fields(execution)
-            stdout, stderr = parse_outputs(stdout, stderr)
+            stdout, stderr = parse_outputs(stdout, stderr, self.max_output_chars)
             action_status = ActionStatus.TIMEOUT if timed_out else (
                 ActionStatus.SUCCESS if returncode == 0 else ActionStatus.ERROR
             )

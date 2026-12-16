@@ -13,9 +13,16 @@ def truncate_output(output: str | None, limit: int = MAX_OUTPUT_CHARS) -> str:
     return (output or "")[-limit:] if limit else ""
 
 
-def parse_outputs(stdout: str | None, stderr: str | None) -> tuple[str, str]:
-    """Return stdout and stderr clipped to their last 2,000 characters."""
-    return truncate_output(stdout), truncate_output(stderr)
+def parse_outputs(stdout: str | None, stderr: str | None,
+                  limit: int = MAX_OUTPUT_CHARS) -> tuple[str, str]:
+    """Return stdout and stderr clipped to their last ``limit`` characters.
+
+    The configured limit may lower the repository maximum of 2,000 characters,
+    but cannot raise it.
+    """
+    if not 0 <= limit <= MAX_OUTPUT_CHARS:
+        raise ValueError(f"limit must be between 0 and {MAX_OUTPUT_CHARS}")
+    return truncate_output(stdout, limit), truncate_output(stderr, limit)
 
 
 def error_signature(

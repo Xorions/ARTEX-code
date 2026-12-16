@@ -1,0 +1,198 @@
+"""Startup, seed-node, and dry-run tests for the CLI entry point."""
+
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from config.settings import Settings, SettingsError
+from src.main import main, run_application, seed_asset_graph_from_scope
+from src.memory.asset_graph import AssetGraph
+from src.memory.storage import SQLiteStorage
+
+
+def _scope(today: date | None = None) -> dict[str, Any]:
+    today = today or date.today()
+    return {
+        "version": 1,
+        "engagement": {
+            "name": "unit-test",
+            "authorized_by": "test-authority",
+            "authorization_ref": "authorization.pdf",
+            "start_date": (today - timedelta(days=1)).isoformat(),
+            "end_date": (today + timedelta(days=2)).isoformat(),
+        },
+        "targets": {
+            "allowed": [
+                {"type": "domain", "value": "*.example.test"},
+                {"type": "cidr", "value": "192.0.2.0/24"},
+            ],
+            "denied": [{"type": "domain", "value": "admin.example.test"}],
+        },
+        "actions": {"allowed": ["recon", "scan", "fuzz", "enum", "verify", "exploit_check"],
+                    "denied": ["exploit_execute", "dos"]},
+        "http_policy": {"allowed_methods": ["GET", "HEAD", "OPTIONS"],
+                        "follow_redirects": True, "max_redirects": 2},
+        "rate_limits": {"requests_per_second": 3, "max_concurrent_connections": 5},
+        "sandbox_network": {"egress_allowlist": [], "deny_host_network": True},
+        "escalation": {"on_circuit_breaker_trip": "pause_and_notify", "notify_channel": "unit"},
+    }
+
+
+def _write_valid_scope(root: Path, scope: dict[str, Any] | None = None) -> Path:
+    """Create a config folder and authorization reference for a valid fixture."""
+    config_dir = root / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (root / "authorization.pdf").write_bytes(b"test authorization reference")
+    path = config_dir / "scope.yaml"
+    (path.parent / "scope.yaml").write_text(yaml.safe_dump(scope or _scope()), encoding="utf-8")
+    return path
+
+
+def _settings(scope_path: Path, database_path: Path) -> Settings:
+    """Create settings that point all persistent files into a test directory."""
+    return Settings(scope_path=str(scope_path), database_path=str(database_path),
+                    max_iterations=2, max_output_chars=2_000)
+
+
+@pytest.mark.parametrize("case", ["expired", "missing_authorization", "host_network_allowed"])
+def test_startup_fails_closed_before_storage_for_invalid_scope(
+    tmp_path: Path, case: str
+) -> None:
+    scope = _scope()
+    if case == "expired":
+        scope["engagement"]["end_date"] = (date.today() - timedelta(days=1)).isoformat()
+    elif case == "missing_authorization":
+        scope["engagement"]["authorization_ref"] = "does-not-exist.pdf"
+    else:
+        scope["sandbox_network"]["deny_host_network"] = False
+    scope_path = _write_valid_scope(tmp_path, scope)
+    storage_factory = pytest.fail
+    result = run_application(
+        _settings(scope_path, tmp_path / "should-not-exist.sqlite"),
+        dry_run=True,
+        storage_factory=storage_factory,
+    )
+    assert result == 2
+    assert not (tmp_path / "should-not-exist.sqlite").exists()
+
+
+def test_startup_fails_closed_when_scope_file_is_missing(tmp_path: Path) -> None:
+    result = run_application(_settings(tmp_path / "missing.yaml", tmp_path / "memory.sqlite"), dry_run=True,
+                             storage_factory=pytest.fail)
+    assert result == 2
+    assert not (tmp_path / "memory.sqlite").exists()
+
+
+def test_seed_nodes_include_every_allowed_target_and_metadata(tmp_path: Path) -> None:
+    scope = _scope()
+    storage = SQLiteStorage(tmp_path / "seed.sqlite")
+    graph = AssetGraph(storage)
+    ids = seed_asset_graph_from_scope(scope, graph)
+    assert len(ids) == 2
+    assert len(set(ids)) == 2
+    first, second = (graph.get_node(asset_id) for asset_id in ids)
+    assert first == {"node_type": "seed_target", "value": "*.example.test",
+                     "source": "scope.yaml", "target_type": "domain"}
+    assert second == {"node_type": "seed_target", "value": "192.0.2.0/24",
+                      "source": "scope.yaml", "target_type": "cidr"}
+    assert seed_asset_graph_from_scope(scope, graph) == ids
+    storage.close()
+
+
+def test_dry_run_validates_and_seeds_without_llm_or_sandbox(tmp_path: Path) -> None:
+    scope_path = _write_valid_scope(tmp_path)
+    database_path = tmp_path / "dry-run.sqlite"
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("dry-run must not construct LLM, graph workflow, or sandbox")
+
+    result = run_application(
+        _settings(scope_path, database_path), dry_run=True,
+        llm_factory=forbidden,
+        workflow_builder=forbidden,
+        sandbox_factory=forbidden,
+    )
+    assert result == 0
+    with SQLiteStorage(database_path) as storage:
+        graph = AssetGraph(storage)
+        assert graph.graph.number_of_nodes() == 2
+        assert {attrs["value"] for _, attrs in graph.graph.nodes(data=True)} == {
+            "*.example.test", "192.0.2.0/24"
+        }
+
+
+def test_cli_dry_run_flag_is_forwarded_without_model_initialization(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    scope_path = _write_valid_scope(tmp_path)
+    settings = _settings(scope_path, tmp_path / "cli.sqlite")
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls: settings))
+    observed: dict[str, Any] = {}
+
+    def fake_run(application_settings: Settings, **kwargs: Any) -> int:
+        observed["settings"] = application_settings
+        observed.update(kwargs)
+        return 0
+
+    monkeypatch.setattr("src.main.run_application", fake_run)
+    assert main(["--scope", str(scope_path), "--database", str(tmp_path / "override.sqlite"),
+                 "--max-iterations", "4", "--dry-run"]) == 0
+    assert observed["dry_run"] is True
+    assert observed["max_iterations"] == 4
+    assert observed["settings"].scope_path == str(scope_path)
+    assert observed["settings"].database_path == str(tmp_path / "override.sqlite")
+
+
+def test_non_dry_run_uses_bounded_workflow_cycles(tmp_path: Path) -> None:
+    scope_path = _write_valid_scope(tmp_path)
+    database_path = tmp_path / "run.sqlite"
+    events: list[str] = []
+
+    class FakeWorkflow:
+        def __init__(self) -> None:
+            self.cycles = 0
+
+        def invoke(self, state: dict[str, Any]) -> dict[str, Any]:
+            events.append("workflow")
+            self.cycles += 1
+            return {"intents": [object()] if self.cycles == 1 else [], "worker_results": []}
+
+    class FakeSandbox:
+        def __init__(self, **kwargs: Any) -> None:
+            events.append("sandbox")
+
+    workflow = FakeWorkflow()
+    result = run_application(
+        _settings(scope_path, database_path), max_iterations=5,
+        llm_factory=lambda _settings, role: events.append(f"llm:{role}") or object(),
+        workflow_builder=lambda planner, factory: workflow,
+        sandbox_factory=FakeSandbox,
+    )
+    assert result == 0
+    assert workflow.cycles == 2
+    assert events == ["llm:planner", "llm:worker", "sandbox", "workflow", "workflow"]
+
+
+def test_settings_load_dotenv_and_enforce_safe_bounds(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("OPENAI_API_KEY=file-secret\nMAX_RETRIES=2\nMAX_OUTPUT_CHARS=1500\n", encoding="utf-8")
+    settings = Settings.from_env(env_file, environ={"OPENAI_API_KEY": "process-secret"})
+    assert settings.openai_api_key == "process-secret"
+    assert settings.max_retries == 2
+    assert settings.max_output_chars == 1_500
+    assert "process-secret" not in repr(settings)
+    with pytest.raises(SettingsError):
+        Settings.from_env(env_file, environ={"MAX_RETRIES": "4"})
+
+
+def test_seed_node_has_no_finding_or_synthetic_action_evidence(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "seed-no-finding.sqlite")
+    graph = AssetGraph(storage)
+    ids = seed_asset_graph_from_scope(_scope(), graph)
+    assert storage.list_findings() == []
+    assert storage.list_action_logs() == []
+    assert all(graph.has_node(asset_id) for asset_id in ids)
+    storage.close()

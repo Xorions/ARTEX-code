@@ -1,6 +1,6 @@
 # Roadmap Implementasi
 
-Status per 2026-12-16: Fase 0–4 telah diimplementasikan; desain kontrak data & scope tetap mengacu pada `state-contract.md` dan `scope-schema.md`.
+Status per 2026-12-17: Fase 0–5 telah diimplementasikan; desain kontrak data & scope tetap mengacu pada `state-contract.md` dan `scope-schema.md`.
 
 ## Fase 0 — Fondasi (saat ini)
 - [x] Kunci skema `Intent`, `ActionLog`, `Finding`
@@ -39,9 +39,10 @@ Status per 2026-12-16: Fase 0–4 telah diimplementasikan; desain kontrak data &
 - [x] Unit test agent dengan mock LLM, sandbox, dan workflow (`tests/test_agents.py`)
 
 ## Fase 5 — Entry Point & Seed Node
-- [ ] `src/main.py` — startup validation `scope.yaml`, Seed Node, panggil Planner pertama
-- [ ] `docker-compose.yml` — orkestrator + sandbox container
-- [ ] `config/settings.py` — baca batas retry/timeout/max token dari env
+- [x] `src/main.py` — validasi startup ketat `scope.yaml`, Seed Node, bounded workflow runner, dan `--dry-run`
+- [x] `docker-compose.yml` + `Dockerfile` — orkestrator dan sandbox dengan jaringan sandbox `none`
+- [x] `config/settings.py` — API key/provider/model, retry, timeout, batas output, database, scope, dan iterasi dari env
+- [x] `tests/test_main.py` — startup fail-closed, authorization/date/network, Seed Node, settings, dan dry-run
 
 ## Fase 6 — End-to-End & Hardening
 - [ ] Uji coba end-to-end terhadap target uji lokal (mis. DVWA/Juice Shop di Docker, bukan target eksternal)

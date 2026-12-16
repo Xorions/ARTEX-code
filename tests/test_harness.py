@@ -1,5 +1,6 @@
 """Unit coverage for scope enforcement, output parsing and sandbox setup."""
 
+import json
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -199,10 +200,9 @@ def test_sandbox_manager_reports_isolated_network_and_builds_restricted_run(monk
         if command[1:3] == ["network", "inspect"]:
             return SimpleNamespace(returncode=0, stdout='[{"Name":"none","Driver":"null"}]', stderr="")
         observed["command"] = command
-        mount = next(arg for arg in command if "dst=/run/artex/scope.json" in arg)
-        source = Path(mount.split("src=", 1)[1].split(",dst=", 1)[0])
-        import json
-        observed["snapshot"] = json.loads(source.read_text(encoding="utf-8"))
+        observed["input"] = kwargs["input"]
+        envarg = next(arg for arg in command if arg.startswith("ARTEX_SCOPE_SNAPSHOT="))
+        observed["snapshot"] = json.loads(envarg.split("=", 1)[1])
         return SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
     monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
@@ -212,7 +212,8 @@ def test_sandbox_manager_reports_isolated_network_and_builds_restricted_run(monk
     assert "--network" in observed["command"] and observed["command"][observed["command"].index("--network") + 1] == "none"
     assert "--cap-drop" in observed["command"]
     assert "--read-only" in observed["command"]
-    assert "ARTEX_SCOPE_SNAPSHOT_PATH=/run/artex/scope.json" in observed["command"]
+    assert "-i" in observed["command"]
+    assert observed["input"] == "print('ok')"
     assert observed["snapshot"] == constraints
 
 
