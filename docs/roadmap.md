@@ -1,6 +1,6 @@
 # Roadmap Implementasi
 
-Status per 2026-12-16: Fase 0–3 telah diimplementasikan; desain kontrak data & scope tetap mengacu pada `state-contract.md` dan `scope-schema.md`.
+Status per 2026-12-16: Fase 0–4 telah diimplementasikan; desain kontrak data & scope tetap mengacu pada `state-contract.md` dan `scope-schema.md`.
 
 ## Fase 0 — Fondasi (saat ini)
 - [x] Kunci skema `Intent`, `ActionLog`, `Finding`
@@ -32,10 +32,11 @@ Status per 2026-12-16: Fase 0–3 telah diimplementasikan; desain kontrak data &
 - [x] Unit test mocked untuk Tools SDK (`tests/test_tools_sdk.py`)
 
 ## Fase 4 — Agents
-- [ ] `src/prompts/planner_prompt.md`, `src/prompts/worker_prompt.md`
-- [ ] `src/agents/planner.py`
-- [ ] `src/agents/worker.py` — termasuk self-healing loop & circuit breaker
-- [ ] `src/agents/graph_workflow.py` — rangkai Planner ↔ Worker via LangGraph
+- [x] `src/prompts/planner_prompt.md`, `src/prompts/worker_prompt.md`
+- [x] `src/agents/planner.py` — hanya mengeluarkan Intent untuk asset yang ada dan memaksa VERIFY untuk critical/unconfirmed
+- [x] `src/agents/worker.py` — SDK discovery dinamis, anti-loop, guardrails, self-healing loop & circuit breaker
+- [x] `src/agents/graph_workflow.py` — rangkai Planner ↔ Worker via LangGraph fan-out
+- [x] Unit test agent dengan mock LLM, sandbox, dan workflow (`tests/test_agents.py`)
 
 ## Fase 5 — Entry Point & Seed Node
 - [ ] `src/main.py` — startup validation `scope.yaml`, Seed Node, panggil Planner pertama

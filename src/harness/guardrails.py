@@ -146,6 +146,8 @@ def _validate_scope_shape(scope: Any) -> None:
 
 def _target_matches(target: str, rule: dict[str, str]) -> bool:
     """Match a host or IP against a domain glob, IP or CIDR rule."""
+    if not isinstance(rule, dict) or rule.get("type") not in {"domain", "cidr", "ip"} or not isinstance(rule.get("value"), str):
+        return False
     value, kind = rule["value"].lower().rstrip("."), rule["type"]
     candidate = target.lower().rstrip(".")
     if kind == "domain":
@@ -198,7 +200,12 @@ def evaluate_intent(
     end = date.fromisoformat(scope["engagement"]["end_date"])
     if not start <= current <= end:
         return GuardrailDecision(False, 1, "Engagement is outside its authorized date range", ActionStatus.SCOPE_REJECTED)
-    if any(_target_matches(target, rule) for rule in scope["targets"]["denied"]):
+    snapshot_targets = intent.constraints.get("targets")
+    snapshot_denied = (snapshot_targets.get("denied", [])
+                       if isinstance(snapshot_targets, dict)
+                       and isinstance(snapshot_targets.get("denied", []), list) else [])
+    denied_rules = [*scope["targets"]["denied"], *snapshot_denied]
+    if any(_target_matches(target, rule) for rule in denied_rules):
         return GuardrailDecision(False, 2, "Target matches targets.denied", ActionStatus.SCOPE_REJECTED)
     if not any(_target_matches(target, rule) for rule in scope["targets"]["allowed"]):
         return GuardrailDecision(False, 3, "Target does not match targets.allowed", ActionStatus.SCOPE_REJECTED)
@@ -224,6 +231,10 @@ def evaluate_intent(
                     or not isinstance(snapshot_targets.get("allowed"), list)
                     or not isinstance(snapshot_targets.get("denied"), list)):
                 raise ScopeConfigurationError("Intent target scope snapshot is malformed")
+            if any(not isinstance(rule, dict) or rule.get("type") not in {"domain", "cidr", "ip"}
+                   or not isinstance(rule.get("value"), str)
+                   for rule in snapshot_targets["allowed"] + snapshot_targets["denied"]):
+                raise ScopeConfigurationError("Intent target scope snapshot contains an invalid rule")
             live_targets = scope["targets"]
             if snapshot_targets["allowed"] != live_targets["allowed"]:
                 raise ScopeConfigurationError("Intent target snapshot may not broaden or replace targets.allowed")

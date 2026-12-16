@@ -1,0 +1,346 @@
+"""Unit tests for Planner, Worker, and the LangGraph workflow."""
+
+import json
+import hashlib
+import sys
+import types
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from types import SimpleNamespace
+
+import pytest
+
+from src.agents.graph_workflow import build_workflow
+from src.agents.planner import Planner
+from src.agents.state import (
+    ActionLog,
+    ActionStatus,
+    Finding,
+    FindingSeverity,
+    Intent,
+    IntentStatus,
+    IntentType,
+)
+from src.agents.worker import Worker, WorkerResult
+from src.harness.guardrails import DockerNetworkState, scope_constraints_snapshot
+from src.memory.asset_graph import AssetGraph
+from src.memory.exploration_graph import ExplorationGraph
+from src.memory.storage import SQLiteStorage
+
+
+@pytest.fixture
+def scope() -> dict:
+    today = date.today().isoformat()
+    return {
+        "version": 1,
+        "engagement": {"name": "unit", "authorized_by": "authorized tester",
+                       "authorization_ref": "not-used-in-unit-test.pdf",
+                       "start_date": today, "end_date": today},
+        "targets": {"allowed": [{"type": "domain", "value": "*.example.test"}],
+                    "denied": [{"type": "domain", "value": "admin.example.test"}]},
+        "actions": {"allowed": ["recon", "scan", "fuzz", "enum", "verify", "exploit_check"],
+                    "denied": ["exploit_execute", "dos"]},
+        "http_policy": {"allowed_methods": ["GET", "HEAD", "OPTIONS"],
+                        "follow_redirects": True, "max_redirects": 2},
+        "rate_limits": {"requests_per_second": 2, "max_concurrent_connections": 2},
+        "sandbox_network": {"egress_allowlist": [], "deny_host_network": True},
+        "escalation": {"on_circuit_breaker_trip": "pause_and_notify", "notify_channel": "test"},
+    }
+
+
+@pytest.fixture
+def memory() -> tuple[SQLiteStorage, AssetGraph, ExplorationGraph, str]:
+    storage = SQLiteStorage(":memory:")
+    assets = AssetGraph(storage)
+    exploration = ExplorationGraph(storage)
+    asset_id = assets.upsert_node("host", "api.example.test")
+    return storage, assets, exploration, asset_id
+
+
+class FakeLLM:
+    """Queue-based mock model that captures prompts for assertions."""
+
+    def __init__(self, *responses: object) -> None:
+        self.responses = list(responses)
+        self.prompts: list[str] = []
+
+    def invoke(self, prompt: str) -> object:
+        self.prompts.append(prompt)
+        if not self.responses:
+            raise AssertionError("Unexpected LLM invocation")
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+class FakeSandbox:
+    """Mock isolated sandbox that returns queued process results."""
+
+    def __init__(self, *results: object) -> None:
+        self.results = list(results)
+        self.calls: list[dict] = []
+
+    def network_state(self) -> DockerNetworkState:
+        return DockerNetworkState("none", True, (), True)
+
+    def run_script(self, script: str, **kwargs: object) -> object:
+        self.calls.append({"script": script, **kwargs})
+        if not self.results:
+            raise AssertionError("Unexpected sandbox execution")
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def _sandbox_result(returncode: int, stdout: str = "", stderr: str = "", *, timed_out: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr,
+                           timed_out=timed_out, duration_ms=17)
+
+
+def test_planner_worker_normal_flow_and_dynamic_sdk_catalog(
+    scope: dict, memory: tuple[SQLiteStorage, AssetGraph, ExplorationGraph, str]
+) -> None:
+    storage, assets, exploration, asset_id = memory
+    llm = FakeLLM(
+        json.dumps({"intents": [{"type": "recon", "objective": "Resolve the authorized host", "target_asset_id": asset_id},
+                                 {"type": "scan", "objective": "Out of graph", "target_asset_id": "invented-id"}]}),
+        "from tools_sdk.recon import dns_lookup\nprint(dns_lookup('api.example.test'))",
+        "[]",
+    )
+    planner = Planner(llm, assets, exploration, scope)
+    intents = planner.plan()
+    assert len(intents) == 1
+    intent = intents[0]
+    assert intent.target_asset_id == asset_id
+    assert intent.constraints == scope_constraints_snapshot(scope)
+
+    sandbox = FakeSandbox(_sandbox_result(0, '{"status":"ok","records":[]}'))
+    worker = Worker(llm, assets, exploration, sandbox, scope)
+    result = worker.run(intent)
+    assert result.intent.status is IntentStatus.DONE
+    assert len(result.actions) == 1 and result.actions[0].status is ActionStatus.SUCCESS
+    assert result.actions[0].tools_used == ["recon.dns_lookup"]
+    assert len(sandbox.calls) == 1
+    assert sandbox.calls[0]["constraints"] == intent.constraints
+    worker_prompt = llm.prompts[1]
+    assert "recon.dns_lookup(hostname: str)" in worker_prompt
+    assert "Records are deduplicated and sorted" in worker_prompt
+    assert storage.get_action_log(result.actions[0].id) is not None
+
+
+def test_planner_forces_verify_for_critical_unconfirmed_finding(
+    scope: dict, memory: tuple[SQLiteStorage, AssetGraph, ExplorationGraph, str]
+) -> None:
+    _, assets, exploration, asset_id = memory
+    evidence_log = ActionLog(intent_id="prior-intent", script_hash="sha", status=ActionStatus.SUCCESS)
+    exploration.add_action(evidence_log)
+    finding = Finding(source_intent_id="prior-intent", source_action_log_id=evidence_log.id,
+                      asset_id=asset_id, finding_type="potential_vuln",
+                      severity=FindingSeverity.CRITICAL, confidence="unconfirmed",
+                      data={"evidence": "observed in sandbox"})
+    assets.add_finding(finding)
+    llm = FakeLLM('{"intents": []}')
+    intents = Planner(llm, assets, exploration, scope).plan()
+    assert len(intents) == 1
+    assert intents[0].type is IntentType.VERIFY
+    assert intents[0].priority == 1
+    assert intents[0].target_asset_id == asset_id
+    assert finding.id in intents[0].objective
+
+
+def test_worker_self_heals_after_error_and_completes(scope: dict, memory) -> None:
+    storage, assets, exploration, asset_id = memory
+    intent = Intent(type=IntentType.SCAN, objective="Inspect the authorized host",
+                    target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    llm = FakeLLM("print('first approach')", "print('repaired approach')", "[]")
+    sandbox = FakeSandbox(_sandbox_result(1, stderr="Traceback\nValueError: invalid scan option"),
+                          _sandbox_result(0, stdout="443/tcp open https"))
+    result = Worker(llm, assets, exploration, sandbox, scope).run(intent)
+    assert len(result.actions) == 2
+    assert result.actions[0].error_signature == "ValueError:worker_script"
+    assert result.actions[0].status is ActionStatus.ERROR
+    assert result.actions[1].status is ActionStatus.SUCCESS
+    assert result.intent.status is IntentStatus.DONE
+    assert result.intent.retry_count == 1
+    assert len(sandbox.calls) == 2
+    assert "invalid scan option" in llm.prompts[1]
+    assert storage.get_action_log(result.actions[0].id) is not None
+
+
+def test_worker_allows_at_most_three_retries_when_errors_change(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope), max_retries=3)
+    llm = FakeLLM("print('one')", "print('two')", "print('three')", "print('four')", "[]")
+    sandbox = FakeSandbox(_sandbox_result(1, stderr="ValueError: first"),
+                          _sandbox_result(1, stderr="TypeError: second"),
+                          _sandbox_result(1, stderr="KeyError: third"),
+                          _sandbox_result(0, stdout="completed"))
+    result = Worker(llm, assets, exploration, sandbox, scope).run(intent)
+    assert len(result.actions) == 4
+    assert [action.attempt_number for action in result.actions] == [1, 2, 3, 4]
+    assert result.intent.retry_count == 3
+    assert result.intent.status is IntentStatus.DONE
+
+
+def test_worker_trips_circuit_breaker_after_three_identical_errors(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope), max_retries=3)
+    llm = FakeLLM("print('approach 1')", "print('approach 2')", "print('approach 3')")
+    error = _sandbox_result(1, stderr="ValueError: repeated parser failure")
+    sandbox = FakeSandbox(error, error, error)
+    result = Worker(llm, assets, exploration, sandbox, scope).run(intent)
+    assert len(result.actions) == 3
+    assert len(sandbox.calls) == 3
+    assert result.intent.status is IntentStatus.BLOCKED
+    assert "Circuit breaker tripped" in result.reason
+    assert all(action.error_signature == "ValueError:worker_script" for action in result.actions)
+
+
+def test_worker_persists_finding_only_with_action_log_and_exact_evidence(scope: dict, memory) -> None:
+    storage, assets, exploration, asset_id = memory
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    extraction = {"findings": [{
+        "finding_type": "open_port", "severity": "medium", "confidence": "certain",
+        "asset_id": asset_id, "data": {"port": 443}, "evidence": "443/tcp open https",
+    }, {
+        "finding_type": "unsupported_claim", "severity": "critical", "confidence": "likely",
+        "asset_id": asset_id, "data": {}, "evidence": "not present in output",
+    }]}
+    llm = FakeLLM("print('scan')", json.dumps(extraction))
+    sandbox = FakeSandbox(_sandbox_result(0, stdout="443/tcp open https"))
+    result = Worker(llm, assets, exploration, sandbox, scope).run(intent)
+    assert len(result.findings) == 1
+    saved = storage.list_findings(asset_id)
+    assert len(saved) == 1
+    assert saved[0]["source_action_log_id"] == result.actions[0].id
+    assert storage.get_action_log(saved[0]["source_action_log_id"]) is not None
+    assert saved[0]["data"]["evidence"] == "443/tcp open https"
+
+
+def test_worker_blocks_scope_rejected_target_before_sandbox(scope: dict, memory) -> None:
+    _, assets, exploration, _ = memory
+    denied_id = assets.upsert_node("host", "admin.example.test")
+    intent = Intent(target_asset_id=denied_id, constraints=scope_constraints_snapshot(scope))
+    llm = FakeLLM("print('must not run')")
+    sandbox = FakeSandbox()
+    result = Worker(llm, assets, exploration, sandbox, scope).run(intent)
+    assert result.intent.status is IntentStatus.BLOCKED
+    assert not sandbox.calls
+    assert result.actions[0].status is ActionStatus.SCOPE_REJECTED
+
+
+def test_worker_honors_additional_denials_in_intent_scope_snapshot(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    constraints = scope_constraints_snapshot(scope)
+    constraints["targets"]["denied"].append({"type": "domain", "value": "api.example.test"})
+    intent = Intent(target_asset_id=asset_id, constraints=constraints)
+    llm = FakeLLM("print('must not run')")
+    sandbox = FakeSandbox()
+    result = Worker(llm, assets, exploration, sandbox, scope).run(intent)
+    assert result.intent.status is IntentStatus.BLOCKED
+    assert not sandbox.calls
+
+
+def test_worker_skips_identical_script_hash(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    previous_intent = Intent(target_asset_id=asset_id)
+    exploration.record_intent(previous_intent)
+    previous_log = ActionLog(intent_id=previous_intent.id,
+                             script_hash=hashlib.sha256("print('same')".encode()).hexdigest())
+    exploration.add_action(previous_log)
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    llm = FakeLLM("print('same')")
+    sandbox = FakeSandbox()
+    result = Worker(llm, assets, exploration, sandbox, scope).run(intent)
+    assert result.intent.status is IntentStatus.SKIPPED
+    assert not sandbox.calls
+
+
+def test_shared_memory_accepts_parallel_worker_action_logs(memory) -> None:
+    storage, assets, exploration, asset_id = memory
+    intent = Intent(target_asset_id=asset_id)
+    exploration.record_intent(intent)
+
+    def record(index: int) -> None:
+        exploration.add_action(ActionLog(intent_id=intent.id, script_hash=f"script-{index}",
+                                         status=ActionStatus.SUCCESS, attempt_number=1))
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(record, range(12)))
+        node_ids = list(pool.map(lambda _: assets.upsert_node("service", "https://api.example.test"), range(12)))
+    assert len(storage.list_action_logs(intent.id)) == 12
+    assert len(set(node_ids)) == 1
+
+
+def test_langgraph_fans_out_planner_intents(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise graph wiring with a small in-process LangGraph API test double."""
+    sent: list[object] = []
+    start, end = "__start__", "__end__"
+
+    class Send:
+        def __init__(self, node: str, arg: dict) -> None:
+            self.node, self.arg = node, arg
+            sent.append(self)
+
+    class Compiled:
+        def __init__(self, nodes: dict, route) -> None:
+            self.nodes, self.route = nodes, route
+
+        def invoke(self, state: dict) -> dict:
+            state = dict(state)
+            state.update(self.nodes["planner"](state))
+            sends = self.route(state)
+            if sends == end:
+                return state
+            results = []
+            for item in sends:
+                results.extend(self.nodes[item.node](item.arg)["worker_results"])
+            state["worker_results"] = state.get("worker_results", []) + results
+            return state
+
+    class StateGraph:
+        def __init__(self, schema) -> None:
+            self.nodes, self.route = {}, None
+
+        def add_node(self, name: str, node) -> None:
+            self.nodes[name] = node
+
+        def add_edge(self, source: str, target: str) -> None:
+            assert source in {start, "worker"} and target in {"planner", end}
+
+        def add_conditional_edges(self, source: str, route) -> None:
+            assert source == "planner"
+            self.route = route
+
+        def compile(self) -> Compiled:
+            return Compiled(self.nodes, self.route)
+
+    langgraph = types.ModuleType("langgraph")
+    graph_module = types.ModuleType("langgraph.graph")
+    types_module = types.ModuleType("langgraph.types")
+    graph_module.END, graph_module.START, graph_module.StateGraph = end, start, StateGraph
+    types_module.Send = Send
+    langgraph.graph, langgraph.types = graph_module, types_module
+    monkeypatch.setitem(sys.modules, "langgraph", langgraph)
+    monkeypatch.setitem(sys.modules, "langgraph.graph", graph_module)
+    monkeypatch.setitem(sys.modules, "langgraph.types", types_module)
+
+    intent_a, intent_b = Intent(target_asset_id="a"), Intent(target_asset_id="b")
+    planner = SimpleNamespace(plan=lambda: [intent_a, intent_b])
+
+    class StubWorker:
+        def __init__(self, intent: Intent) -> None:
+            self.intent = intent
+
+        def run(self, intent: Intent) -> WorkerResult:
+            return WorkerResult(intent=intent)
+
+    graph = build_workflow(planner, StubWorker)
+    result = graph.invoke({"worker_results": []})
+    assert result["intents"] == [intent_a, intent_b]
+    assert [item.intent for item in result["worker_results"]] == [intent_a, intent_b]
+    assert len(sent) == 2
+
+

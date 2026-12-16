@@ -1,0 +1,111 @@
+"""Planner that proposes work only for assets already present in the graph."""
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from src.agents.state import FindingSeverity, Intent, IntentType
+from src.harness.guardrails import scope_constraints_snapshot
+from src.memory.asset_graph import AssetGraph
+from src.memory.exploration_graph import ExplorationGraph
+
+
+class Planner:
+    """Read graph state and produce validated Planner Intents."""
+
+    def __init__(self, llm: Any, asset_graph: AssetGraph, exploration_graph: ExplorationGraph,
+                 scope: dict[str, Any], prompt_path: str | Path | None = None) -> None:
+        """Bind the LLM, memory graphs, active scope, and optional prompt file."""
+        self.llm = llm
+        self.asset_graph = asset_graph
+        self.exploration_graph = exploration_graph
+        self.scope = scope
+        self.prompt_path = Path(prompt_path) if prompt_path else Path(__file__).parents[1] / "prompts" / "planner_prompt.md"
+
+    def plan(self) -> list[Intent]:
+        """Ask the model for tasks and enforce existing-asset/VERIFY invariants."""
+        snapshot = self.asset_graph.snapshot()
+        known_assets = {node["id"] for node in snapshot["nodes"]}
+        findings = self.asset_graph.storage.list_findings()
+        critical_unconfirmed = [finding for finding in findings
+                                if finding.get("severity") == FindingSeverity.CRITICAL.value
+                                and finding.get("confidence") == "unconfirmed"
+                                and finding.get("asset_id") in known_assets]
+        request = {
+            "asset_graph": snapshot,
+            "exploration_graph": self.exploration_graph.summary(),
+            "critical_unconfirmed_findings": critical_unconfirmed,
+            "scope": {"targets": self.scope.get("targets", {}),
+                      "actions": self.scope.get("actions", {}),
+                      "http_policy": self.scope.get("http_policy", {})},
+        }
+        prompt = f"{self.prompt_path.read_text(encoding='utf-8')}\n\nCurrent state (JSON):\n{json.dumps(request, default=str, ensure_ascii=False)}"
+        proposals: list[dict[str, Any]] = []
+        try:
+            proposals = self._parse_proposals(self._invoke(prompt))
+        except Exception:
+            proposals = []
+        constraints = scope_constraints_snapshot(self.scope)
+        intents: list[Intent] = []
+        seen: set[tuple[str, str]] = set()
+        for proposal in proposals:
+            target_asset_id = proposal.get("target_asset_id")
+            if not isinstance(target_asset_id, str) or target_asset_id not in known_assets:
+                continue
+            try:
+                intent_type = IntentType(proposal.get("type"))
+            except (ValueError, TypeError):
+                continue
+            objective = proposal.get("objective")
+            if not isinstance(objective, str) or not objective.strip():
+                continue
+            priority = proposal.get("priority", 3)
+            if not isinstance(priority, int) or isinstance(priority, bool) or not 1 <= priority <= 5:
+                priority = 3
+            key = (intent_type.value, target_asset_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            intents.append(Intent(type=intent_type, objective=objective.strip()[:2000],
+                                  target_asset_id=target_asset_id, priority=priority,
+                                  created_by="planner", constraints=constraints.copy()))
+        for finding in critical_unconfirmed:
+            asset_id = finding["asset_id"]
+            objective = f"Verify critical unconfirmed finding {finding['id']} using a non-destructive check."
+            intents.append(Intent(type=IntentType.VERIFY, objective=objective,
+                                  target_asset_id=asset_id, priority=1,
+                                  created_by="planner", constraints=constraints.copy()))
+        for intent in intents:
+            self.exploration_graph.record_intent(intent)
+        return intents
+
+    def _invoke(self, prompt: str) -> Any:
+        """Call an injected Runnable or callable model."""
+        return self.llm.invoke(prompt) if hasattr(self.llm, "invoke") else self.llm(prompt)
+
+    @staticmethod
+    def _parse_proposals(response: Any) -> list[dict[str, Any]]:
+        """Parse the model's JSON response and accept only object proposals."""
+        content = getattr(response, "content", response)
+        if isinstance(content, dict):
+            payload = content
+        elif isinstance(content, list):
+            content = "".join(str(part.get("text", "")) if isinstance(part, dict) else str(part)
+                               for part in content)
+            payload = Planner._parse_json_text(content)
+        elif isinstance(content, str):
+            payload = Planner._parse_json_text(content)
+        else:
+            raise TypeError("Planner model response must contain JSON text")
+        items = payload.get("intents", []) if isinstance(payload, dict) else payload
+        if not isinstance(items, list):
+            raise ValueError("Planner response must contain an intents list")
+        return [item for item in items if isinstance(item, dict)]
+
+    @staticmethod
+    def _parse_json_text(content: str) -> Any:
+        """Decode JSON from plain text or a fenced JSON response."""
+        stripped = content.strip()
+        match = re.search(r"```(?:json)?\s*(.*?)```", stripped, flags=re.IGNORECASE | re.DOTALL)
+        return json.loads(match.group(1) if match else stripped)
