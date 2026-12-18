@@ -45,21 +45,23 @@ def scope_constraints_snapshot(scope: dict[str, Any]) -> dict[str, Any]:
     return {"http_policy": validate_http_policy(scope.get("http_policy")),
             "targets": {"allowed": deepcopy(scope["targets"]["allowed"]),
                         "denied": deepcopy(scope["targets"]["denied"])},
-            "sandbox_network": validate_sandbox_network_policy(scope.get("sandbox_network"))}
+            "sandbox_network": validate_sandbox_network_policy(
+                scope.get("sandbox_network"), scope.get("targets"))}
 
 
-def validate_sandbox_network_policy(policy: Any) -> dict[str, Any]:
-    """Validate the default no-network mode or explicitly named internal lab.
+def validate_sandbox_network_policy(policy: Any, targets: Any = None) -> dict[str, Any]:
+    """Validate no-network, internal-lab, and fail-closed scoped-egress profiles.
 
-    Lab mode is accepted only for a named Docker internal bridge and a
-    non-empty list of explicitly authorized Compose target services.
+    Scoped egress accepts only domain/host targets and rejects literal private,
+    loopback, link-local, reserved, and metadata addresses. The sandbox manager
+    still requires a separately verified proxy/firewall runtime before launch.
     """
     if not isinstance(policy, dict):
         raise ScopeConfigurationError("sandbox_network must be a mapping")
     mode = policy.get("mode", "none")
     allowlist = policy.get("egress_allowlist", [])
-    if mode not in {"none", "internal_lab"}:
-        raise ScopeConfigurationError("sandbox_network.mode must be none or internal_lab")
+    if mode not in {"none", "internal_lab", "scoped_egress"}:
+        raise ScopeConfigurationError("sandbox_network.mode must be none, internal_lab, or scoped_egress")
     if policy.get("deny_host_network") is not True:
         raise ScopeConfigurationError("sandbox_network.deny_host_network must be true")
     if not isinstance(allowlist, list) or any(not isinstance(item, str) or not item for item in allowlist):
@@ -74,10 +76,53 @@ def validate_sandbox_network_policy(policy: Any) -> dict[str, Any]:
             raise ScopeConfigurationError("internal_lab requires explicit lab_target_services")
     elif network_name is not None and (not isinstance(network_name, str) or not network_name.strip()):
         raise ScopeConfigurationError("lab_network_name must be a non-empty string when provided")
+    if mode == "scoped_egress":
+        allowed_targets = targets.get("allowed") if isinstance(targets, dict) else None
+        if not isinstance(allowed_targets, list) or not allowed_targets:
+            raise ScopeConfigurationError("scoped_egress requires non-empty targets.allowed")
+        if not all(_is_safe_public_domain_target(item) for item in allowed_targets):
+            raise ScopeConfigurationError(
+                "scoped_egress targets.allowed must contain only public domain/host rules; private IPs and networks are forbidden")
+        if allowlist:
+            expected = {item["value"].lower().rstrip(".") for item in allowed_targets}
+            configured = {item.lower().rstrip(".") for item in allowlist}
+            if configured != expected:
+                raise ScopeConfigurationError(
+                    "scoped_egress egress_allowlist must exactly match targets.allowed domain rules")
     return {"mode": mode, "deny_host_network": True,
             "egress_allowlist": list(allowlist),
             "lab_network_name": network_name,
             "lab_target_services": list(target_services) if isinstance(target_services, list) else []}
+
+
+def _is_safe_public_domain_target(rule: Any) -> bool:
+    """Reject non-domain rules and literals that could address local services."""
+    if not isinstance(rule, dict) or rule.get("type") != "domain":
+        return False
+    value = rule.get("value")
+    if not isinstance(value, str) or not value.strip():
+        return False
+    host = value.strip().lower().rstrip(".")
+    if host.startswith("*."):
+        host = host[2:]
+    if not host or "*" in host or "/" in host or ":" in host:
+        return False
+    if host in {"localhost", "metadata", "metadata.google.internal"}:
+        return False
+    if host.endswith((".localhost", ".local", ".internal", ".test", ".invalid", ".example")):
+        return False
+    labels = host.split(".")
+    if len(labels) < 2 or any(
+        not label or len(label) > 63 or label.startswith("-") or label.endswith("-")
+        or any(not (char.isascii() and (char.isalnum() or char == "-")) for char in label)
+        for label in labels
+    ):
+        return False
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -178,7 +223,7 @@ def _validate_scope_shape(scope: Any) -> None:
     network = scope["sandbox_network"]
     if not isinstance(network, dict) or not isinstance(network.get("egress_allowlist"), list):
         raise ScopeConfigurationError("sandbox_network.egress_allowlist must be a list")
-    validate_sandbox_network_policy(network)
+    validate_sandbox_network_policy(network, targets)
     if not isinstance(scope["escalation"], dict):
         raise ScopeConfigurationError("escalation must be a mapping")
     validate_http_policy(scope["http_policy"])
@@ -213,13 +258,16 @@ def validate_network(scope: dict[str, Any], actual: DockerNetworkState | dict[st
         return False, "Runtime Docker network configuration has an invalid type"
     if not state.deny_host_network or state.network_mode.lower() == "host":
         return False, "Docker host networking is not denied"
-    policy = validate_sandbox_network_policy(scope["sandbox_network"])
+    policy = validate_sandbox_network_policy(scope["sandbox_network"], scope.get("targets"))
     if policy["mode"] == "none":
         if state.network_mode.lower() != "none":
             return False, "Sandbox must use Docker network_mode=none"
         if state.egress_allowlist:
             return False, "network_mode=none cannot provide the declared egress allowlist"
         return True, "Docker network is isolated (no egress)"
+    if policy["mode"] == "scoped_egress":
+        return False, ("scoped_egress is fail-closed: this build has no allowlist-enforcing "
+                       "proxy/firewall adapter")
     if state.network_mode != "internal_lab":
         return False, "Sandbox is not attached to the validated internal lab network"
     if not state.internal:
@@ -283,8 +331,10 @@ def evaluate_intent(
             if snapshot_policy["max_redirects"] > live_policy["max_redirects"]:
                 raise ScopeConfigurationError("Intent snapshot exceeds current max_redirects")
         if "sandbox_network" in intent.constraints:
-            snapshot_network = validate_sandbox_network_policy(intent.constraints["sandbox_network"])
-            live_network = validate_sandbox_network_policy(scope["sandbox_network"])
+            snapshot_network = validate_sandbox_network_policy(
+                intent.constraints["sandbox_network"], intent.constraints.get("targets"))
+            live_network = validate_sandbox_network_policy(
+                scope["sandbox_network"], scope.get("targets"))
             if snapshot_network["mode"] != live_network["mode"]:
                 raise ScopeConfigurationError("Intent snapshot network mode differs from current scope")
             if snapshot_network["lab_network_name"] != live_network["lab_network_name"]:

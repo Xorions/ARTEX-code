@@ -17,7 +17,7 @@ from src.harness.guardrails import (
     validate_network,
 )
 from src.harness.output_parser import error_signature, parse_execution_result, parse_outputs, truncate_output
-from src.harness.sandbox_manager import SandboxManager
+from src.harness.sandbox_manager import SandboxManager, resolve_tools_sdk_host_path
 
 
 @pytest.fixture
@@ -117,6 +117,30 @@ def test_enforced_internal_lab_network_and_deny_all_network_are_accepted(scope: 
     assert validate_network(scope, DockerNetworkState("none", True, (), True))[0]
 
 
+def test_scoped_egress_policy_is_domain_only_and_rejects_private_hosts(scope: dict) -> None:
+    from src.harness.guardrails import validate_sandbox_network_policy
+
+    scope["targets"] = {"allowed": [{"type": "domain", "value": "*.example.com"}], "denied": []}
+    policy = {"mode": "scoped_egress", "egress_allowlist": [], "deny_host_network": True}
+    assert validate_sandbox_network_policy(policy, scope["targets"])["mode"] == "scoped_egress"
+    for unsafe_host in ("127.0.0.1", "10.2.3.4", "172.16.0.1", "192.168.1.2",
+                        "169.254.169.254", "8.8.8.8", "localhost", "metadata.google.internal",
+                        "node.local", "*.com"):
+        targets = {"allowed": [{"type": "domain", "value": unsafe_host}], "denied": []}
+        with pytest.raises(ScopeConfigurationError, match="private IPs"):
+            validate_sandbox_network_policy(policy, targets)
+    private_range = {"allowed": [{"type": "cidr", "value": "10.0.0.0/8"}], "denied": []}
+    with pytest.raises(ScopeConfigurationError):
+        validate_sandbox_network_policy(policy, private_range)
+
+
+def test_scoped_egress_never_accepts_unrestricted_network(scope: dict) -> None:
+    scope["targets"] = {"allowed": [{"type": "domain", "value": "api.example.com"}], "denied": []}
+    scope["sandbox_network"] = {"mode": "scoped_egress", "egress_allowlist": [], "deny_host_network": True}
+    valid, reason = validate_network(scope, DockerNetworkState("bridge", True, (), True))
+    assert not valid and "proxy/firewall" in reason
+
+
 def test_scope_loader_requires_authorization_dates_and_secure_network(tmp_path: Path, scope: dict) -> None:
     import yaml
 
@@ -203,7 +227,8 @@ def test_parse_execution_result_truncates_streams_and_normalizes_cli_error() -> 
 def test_sandbox_manager_reports_isolated_network_and_builds_restricted_run(monkeypatch, tmp_path: Path) -> None:
     script = tmp_path / "worker.py"
     script.write_text("print('ok')", encoding="utf-8")
-    manager = SandboxManager()
+    sdk_path = Path(__file__).resolve().parents[1] / "sandbox_env" / "tools_sdk"
+    manager = SandboxManager(host_tools_sdk_path=sdk_path)
     observed: dict = {}
     constraints = {"http_policy": {"allowed_methods": ["GET"], "follow_redirects": False,
                                    "max_redirects": 0},
@@ -227,6 +252,8 @@ def test_sandbox_manager_reports_isolated_network_and_builds_restricted_run(monk
     assert "--network" in observed["command"] and observed["command"][observed["command"].index("--network") + 1] == "none"
     assert "--cap-drop" in observed["command"]
     assert "--read-only" in observed["command"]
+    mount = observed["command"][observed["command"].index("--mount") + 1]
+    assert mount == f"type=bind,source={sdk_path.resolve()},target=/opt/tools_sdk,readonly"
     assert "-i" in observed["command"]
     assert observed["input"] == "print('ok')"
     assert observed["snapshot"] == constraints
@@ -241,7 +268,8 @@ def test_sandbox_manager_reports_timeout(monkeypatch, tmp_path: Path) -> None:
         raise subprocess.TimeoutExpired(args[0], 1, output="partial", stderr="timeout")
 
     monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
-    result = SandboxManager().run_script(script)
+    sdk_path = Path(__file__).resolve().parents[1] / "sandbox_env" / "tools_sdk"
+    result = SandboxManager(host_tools_sdk_path=sdk_path).run_script(script)
     assert result.timed_out
     assert result.returncode == -1
     assert result.stdout == "partial"
@@ -270,7 +298,8 @@ def test_sandbox_manager_inspects_internal_lab_before_launch(monkeypatch, tmp_pa
         return SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
     monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
-    manager = SandboxManager()
+    sdk_path = Path(__file__).resolve().parents[1] / "sandbox_env" / "tools_sdk"
+    manager = SandboxManager(host_tools_sdk_path=sdk_path)
     state = manager.network_state(policy)
     assert state.internal and state.connected_services == ("juice-shop",)
     constraints = {"http_policy": {"allowed_methods": ["GET"], "follow_redirects": False,
@@ -281,3 +310,26 @@ def test_sandbox_manager_inspects_internal_lab_before_launch(monkeypatch, tmp_pa
     launch = observed[-1]
     assert launch[launch.index("--network") + 1] == "artex-lab"
     assert launch[launch.index("--label") + 1] == "artex.role=sandbox"
+
+
+def test_tools_sdk_path_uses_override_and_local_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    sdk_override = tmp_path / "sdk"
+    sdk_override.mkdir()
+    monkeypatch.setenv("HOST_TOOLS_SDK_PATH", str(sdk_override))
+    monkeypatch.setenv("ARTEX_DOCKER_IN_DOCKER", "1")
+    assert resolve_tools_sdk_host_path() == sdk_override.resolve()
+    assert resolve_tools_sdk_host_path(sdk_override) == sdk_override.resolve()
+    local_path = Path(__file__).resolve().parents[1] / "sandbox_env" / "tools_sdk"
+    monkeypatch.delenv("HOST_TOOLS_SDK_PATH")
+    assert resolve_tools_sdk_host_path() == local_path.resolve()
+    with pytest.raises(FileNotFoundError, match="HOST_TOOLS_SDK_PATH"):
+        resolve_tools_sdk_host_path(tmp_path / "missing")
+
+
+def test_scoped_egress_manager_fails_closed_without_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    sdk_path = Path(__file__).resolve().parents[1] / "sandbox_env" / "tools_sdk"
+    manager = SandboxManager(host_tools_sdk_path=sdk_path)
+    policy = {"mode": "scoped_egress", "egress_allowlist": [], "deny_host_network": True}
+    targets = {"allowed": [{"type": "domain", "value": "example.com"}], "denied": []}
+    with pytest.raises(RuntimeError, match="allowlist-enforcing proxy/firewall adapter"):
+        manager.network_state(policy, targets)

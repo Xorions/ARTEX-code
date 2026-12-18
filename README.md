@@ -11,7 +11,7 @@ Self-hosted, fail-closed multi-agent security framework. A planner strategizes, 
 ![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white)
 ![LangGraph](https://img.shields.io/badge/LangGraph-0.3.x-1C3C3C?style=flat-square)
 ![Docker](https://img.shields.io/badge/Docker-Isolated_Sandbox-2496ED?style=flat-square&logo=docker&logoColor=white)
-![Tests](https://img.shields.io/badge/Tests-98_Passing-2EA043?style=flat-square&logo=pytest&logoColor=white)
+![Tests](https://img.shields.io/badge/Tests-107_Passing-2EA043?style=flat-square&logo=pytest&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-7B2CBF?style=flat-square)
 
 <p>
@@ -31,7 +31,11 @@ ARTEX-code is intended only for authorized security assessments. Every run requi
 Requirements: Python 3.11+, [`uv`](https://docs.astral.sh/uv/), and Docker.
 
 ```powershell
-Copy-Item .env.example .env
+# Windows: .\setup.ps1
+# Cross-platform:
+uv run python -m src.main --init
+
+# Then review these generated files and configure authorization.
 # Set the provider API key and model choices in .env.
 uv sync
 docker compose build
@@ -64,6 +68,7 @@ See [`docs/architecture.md`](docs/architecture.md), [`docs/state-contract.md`](d
 
 - Scope is validated before seeds, models, or sandbox work are initialized. Denied targets and actions always take precedence over allowed rules.
 - The default worker network is Docker `none`. Optional local-lab mode requires a named Docker internal network and explicitly listed target services; host networking is rejected.
+- `scoped_egress` is validated but unavailable until an allowlist-enforcing proxy/firewall runtime is installed; it fails closed instead of using an unrestricted bridge.
 - HTTP methods and redirects are constrained by `http_policy`. Each redirect hop is checked against allowed and denied targets.
 - Sandbox output is truncated before it enters model context. Retries are bounded, and three identical consecutive error signatures block the Intent.
 - Findings require an existing source ActionLog; model output alone cannot create a Finding.

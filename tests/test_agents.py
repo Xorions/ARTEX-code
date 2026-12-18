@@ -81,7 +81,7 @@ class FakeSandbox:
         self.results = list(results)
         self.calls: list[dict] = []
 
-    def network_state(self, network_policy=None) -> DockerNetworkState:
+    def network_state(self, network_policy=None, targets=None) -> DockerNetworkState:
         return DockerNetworkState("none", True, (), True)
 
     def run_script(self, script: str, **kwargs: object) -> object:

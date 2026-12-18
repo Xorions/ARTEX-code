@@ -10,13 +10,18 @@ services:
       SCOPE_PATH: /app/config/scope.yaml
       DATABASE_PATH: /app/workspace/artex_memory.sqlite3
       SANDBOX_IMAGE: artex-lite-sandbox:latest
+      HOST_TOOLS_SDK_PATH: ${HOST_TOOLS_SDK_PATH:-}
+      ARTEX_DOCKER_IN_DOCKER: "1"
     command: ["python", "-m", "src.main"]
     volumes:
       - ./config/scope.yaml:/app/config/scope.yaml:ro
       - ./docs:/app/docs:ro
       - ./workspace:/app/workspace
-      # The trusted orchestrator uses Docker to launch one-shot sandbox
-      # containers with --network none and read-only scope snapshots.
+      - ./sandbox_env/tools_sdk:/app/sandbox_env/tools_sdk:ro
+      # The Docker daemon needs a host-visible path for worker bind mounts.
+      # Set HOST_TOOLS_SDK_PATH in .env when running this orchestrator in Docker.
+      # The trusted orchestrator launches one-shot workers on the validated
+      # none/internal-lab network with read-only scope snapshots and SDK mounts.
       - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
       sandbox-image:

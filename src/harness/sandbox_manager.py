@@ -1,6 +1,7 @@
 """Run worker scripts in isolated, resource-limited Docker containers."""
 
 import json
+import os
 import subprocess
 import time
 from dataclasses import dataclass
@@ -14,6 +15,34 @@ from src.harness.guardrails import (
     validate_network,
 )
 from src.harness.output_parser import parse_outputs
+
+
+def resolve_tools_sdk_host_path(path_override: str | Path | None = None) -> Path:
+    """Resolve the host-visible SDK directory for Docker's read-only bind mount.
+
+    Args:
+        path_override: Optional path supplied by ``HOST_TOOLS_SDK_PATH``. This
+            is useful when the orchestrator runs in Docker-in-Docker and the
+            Docker daemon sees the SDK at a different host path.
+
+    Returns:
+        An absolute existing directory containing the Tools SDK.
+
+    Raises:
+        FileNotFoundError: If the selected path does not exist or is not a directory.
+    """
+    selected = path_override if path_override is not None else os.environ.get("HOST_TOOLS_SDK_PATH")
+    if (not selected and os.environ.get("ARTEX_DOCKER_IN_DOCKER") == "1"
+            and Path("/.dockerenv").exists()):
+        raise FileNotFoundError(
+            "HOST_TOOLS_SDK_PATH is required when the orchestrator runs in Docker/Docker-in-Docker; "
+            "set it to the SDK path visible to the Docker daemon")
+    path = (Path(selected).expanduser().resolve() if selected else
+            (Path(__file__).resolve().parents[2] / "sandbox_env" / "tools_sdk").resolve())
+    if not path.is_dir():
+        source = "HOST_TOOLS_SDK_PATH" if selected else "repository sandbox_env/tools_sdk"
+        raise FileNotFoundError(f"Tools SDK bind-mount source from {source} is not a directory: {path}")
+    return path
 
 
 @dataclass(frozen=True)
@@ -32,7 +61,8 @@ class SandboxManager:
 
     def __init__(self, image: str = "artex-lite-sandbox:latest", docker_binary: str = "docker",
                  memory_limit: str = "512m", cpu_limit: str = "1.0",
-                 max_output_chars: int = 2_000) -> None:
+                 max_output_chars: int = 2_000,
+                 host_tools_sdk_path: str | Path | None = None) -> None:
         """Configure Docker CLI and conservative container resource limits."""
         if not image or not memory_limit or not cpu_limit:
             raise ValueError("image and resource limits must be non-empty")
@@ -43,15 +73,24 @@ class SandboxManager:
         self.memory_limit = memory_limit
         self.cpu_limit = cpu_limit
         self.max_output_chars = max_output_chars
+        self.tools_sdk_host_path = resolve_tools_sdk_host_path(host_tools_sdk_path)
 
-    def network_state(self, network_policy: dict[str, Any] | None = None) -> DockerNetworkState:
-        """Inspect and validate either Docker's null network or the internal lab.
+    def network_state(self, network_policy: dict[str, Any] | None = None,
+                      targets: dict[str, Any] | None = None) -> DockerNetworkState:
+        """Inspect and validate none/internal-lab modes; reject unenforced egress.
 
         Lab networks must use Docker's internal bridge mode and may contain only
         the explicitly named Compose target services plus ARTEX sandbox workers.
+        Scoped egress requires a dedicated allowlist-enforcing proxy/firewall
+        provider, which is not available in the base runtime; it fails closed.
         """
         policy = validate_sandbox_network_policy(network_policy or {
-            "mode": "none", "deny_host_network": True, "egress_allowlist": []})
+            "mode": "none", "deny_host_network": True, "egress_allowlist": []}, targets)
+        if policy["mode"] == "scoped_egress":
+            validate_sandbox_network_policy(network_policy, targets)
+            raise RuntimeError(
+                "scoped_egress unavailable: this build has no allowlist-enforcing proxy/firewall adapter; "
+                "plain Docker bridge networking is not permitted")
         if policy["mode"] == "none":
             completed = subprocess.run([self.docker_binary, "network", "inspect", "none"],
                                    capture_output=True, text=True, timeout=10, check=False)
@@ -148,11 +187,12 @@ class SandboxManager:
             if not isinstance(policy, dict) or not isinstance(targets, dict):
                 raise ValueError("constraints must include http_policy and targets mappings")
             validate_http_policy(policy)
-            network_policy = validate_sandbox_network_policy(constraints.get("sandbox_network"))
+            network_policy = validate_sandbox_network_policy(
+                constraints.get("sandbox_network"), targets)
             if (not isinstance(targets.get("allowed"), list) or not targets["allowed"]
                     or not isinstance(targets.get("denied"), list)):
                 raise ValueError("constraints.targets must contain allowed and denied lists")
-            actual_network = self.network_state(network_policy)
+            actual_network = self.network_state(network_policy, targets)
             permitted, reason = validate_network({"sandbox_network": network_policy}, actual_network)
             if not permitted:
                 raise ValueError(f"Docker network rejected by scope: {reason}")
@@ -167,6 +207,8 @@ class SandboxManager:
                    "--pids-limit", "128", "--read-only", "--cap-drop", "ALL",
                    "--security-opt", "no-new-privileges", "--user", "65534:65534",
                    "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m,uid=65534,gid=65534"]
+        command.extend(["--mount",
+                        f"type=bind,source={self.tools_sdk_host_path},target=/opt/tools_sdk,readonly"])
         if constraints is not None:
             snapshot = json.dumps(constraints, separators=(",", ":"), ensure_ascii=True)
             command.extend(["--env", f"ARTEX_SCOPE_SNAPSHOT={snapshot}"])

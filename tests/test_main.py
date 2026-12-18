@@ -8,7 +8,7 @@ import pytest
 import yaml
 
 from config.settings import Settings, SettingsError
-from src.main import main, run_application, seed_asset_graph_from_scope
+from src.main import initialize_project, main, run_application, seed_asset_graph_from_scope
 from src.memory.asset_graph import AssetGraph
 from src.memory.storage import SQLiteStorage
 
@@ -84,6 +84,19 @@ def test_startup_fails_closed_when_scope_file_is_missing(tmp_path: Path) -> None
                              storage_factory=pytest.fail)
     assert result == 2
     assert not (tmp_path / "memory.sqlite").exists()
+
+
+def test_startup_fails_closed_for_scoped_egress_without_proxy_adapter(tmp_path: Path) -> None:
+    scope = _scope()
+    scope["targets"] = {"allowed": [{"type": "domain", "value": "api.example.com"}], "denied": []}
+    scope["sandbox_network"] = {
+        "mode": "scoped_egress", "egress_allowlist": [], "deny_host_network": True,
+    }
+    scope_path = _write_valid_scope(tmp_path, scope)
+    database_path = tmp_path / "not-created.sqlite"
+    assert run_application(_settings(scope_path, database_path), dry_run=True,
+                           storage_factory=pytest.fail) == 2
+    assert not database_path.exists()
 
 
 def test_seed_nodes_include_every_allowed_target_and_metadata(tmp_path: Path) -> None:
@@ -173,7 +186,7 @@ def test_non_dry_run_uses_bounded_workflow_cycles(tmp_path: Path) -> None:
     )
     assert result == 0
     assert workflow.cycles == 2
-    assert events == ["llm:planner", "llm:worker", "sandbox", "workflow", "workflow"]
+    assert events == ["sandbox", "llm:planner", "llm:worker", "workflow", "workflow"]
 
 
 def test_settings_load_dotenv_and_enforce_safe_bounds(tmp_path: Path) -> None:
@@ -186,6 +199,56 @@ def test_settings_load_dotenv_and_enforce_safe_bounds(tmp_path: Path) -> None:
     assert "process-secret" not in repr(settings)
     with pytest.raises(SettingsError):
         Settings.from_env(env_file, environ={"MAX_RETRIES": "4"})
+
+
+def test_settings_load_host_tools_sdk_path(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("HOST_TOOLS_SDK_PATH=C:/host/repo/sandbox_env/tools_sdk\n", encoding="utf-8")
+    settings = Settings.from_env(env_file, environ={})
+    assert settings.host_tools_sdk_path == "C:/host/repo/sandbox_env/tools_sdk"
+
+
+def test_init_creates_local_lab_template_and_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / ".env.example").write_text("LLM_PROVIDER=openai\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls: pytest.fail("--init must not load settings")))
+
+    assert main(["--init"]) == 0
+    env_path = tmp_path / ".env"
+    scope_path = tmp_path / "config" / "scope.yaml"
+    assert (tmp_path / "workspace").is_dir()
+    assert (tmp_path / "reports").is_dir()
+    assert env_path.read_text(encoding="utf-8") == "LLM_PROVIDER=openai\n"
+    created_scope = yaml.safe_load(scope_path.read_text(encoding="utf-8"))
+    assert created_scope["sandbox_network"] == {
+        "mode": "internal_lab", "lab_network_name": "artex-lab",
+        "lab_target_services": ["juice-shop"], "egress_allowlist": [],
+        "deny_host_network": True,
+    }
+
+    env_path.write_text("OPENAI_API_KEY=keep-this\n", encoding="utf-8")
+    scope_path.write_text("custom: scope\n", encoding="utf-8")
+    assert main(["--init"]) == 0
+    assert env_path.read_text(encoding="utf-8") == "OPENAI_API_KEY=keep-this\n"
+    assert scope_path.read_text(encoding="utf-8") == "custom: scope\n"
+
+    assert main(["--init", "--force"]) == 0
+    assert env_path.read_text(encoding="utf-8") == "LLM_PROVIDER=openai\n"
+    assert yaml.safe_load(scope_path.read_text(encoding="utf-8"))["version"] == 1
+
+
+def test_initialize_project_creates_missing_only_and_requires_env_example(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match=".env.example"):
+        initialize_project(tmp_path)
+    assert (tmp_path / "workspace").is_dir()
+    assert (tmp_path / "reports").is_dir()
+
+
+def test_force_flag_without_init_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(SystemExit):
+        main(["--force"])
 
 
 def test_seed_node_has_no_finding_or_synthetic_action_evidence(tmp_path: Path) -> None:

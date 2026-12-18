@@ -142,7 +142,8 @@ class Worker:
                 return result
             tools_used = self._tools_in_script(script)
             try:
-                actual_network = self.sandbox_manager.network_state(intent.constraints["sandbox_network"])
+                actual_network = self.sandbox_manager.network_state(
+                    intent.constraints["sandbox_network"], intent.constraints["targets"])
             except Exception as exc:
                 log = ActionLog(intent_id=intent.id, script_hash=script_hash, tools_used=tools_used,
                                 status=ActionStatus.ERROR,

@@ -49,15 +49,17 @@ rate_limits:
   max_concurrent_connections: 10
 
 sandbox_network:
-  mode: none                 # none (default) or explicit internal_lab
-  egress_allowlist:
-    - "*.example-target.com"
-    - "203.0.113.0/24"
+  mode: none                 # none (default), internal_lab, or scoped_egress
+  egress_allowlist: []
   deny_host_network: true      # sandbox tidak boleh lihat jaringan host/orchestrator
   # For a local lab only, explicitly opt in and name targets:
   # mode: internal_lab
   # lab_network_name: artex-lab
   # lab_target_services: [juice-shop]
+  # Scoped egress requires public domain rules and an external enforcement adapter:
+  # (replace targets.allowed so it contains only public domain rules)
+  # mode: scoped_egress
+  # egress_allowlist: ["*.example-target.com"]
 
 escalation:
   on_circuit_breaker_trip: "pause_and_notify"
@@ -89,9 +91,11 @@ Dicek di guardrails sebelum eksekusi skrip; juga diteruskan sebagai parameter ke
 Ketiganya divalidasi saat scope dimuat. Snapshot `http_policy` bersama `targets.allowed`/`targets.denied` pada `Intent.constraints` diteruskan oleh `sandbox_manager.py` ke sandbox. Worker SDK menolak request bila snapshot tidak tersedia, metode tidak diizinkan, atau URL redirect melanggar scope.
 
 ### `sandbox_network`
-- `mode: none` (default) menjalankan worker dengan `--network none`. `mode: internal_lab` hanya menerima Docker bridge bernama yang terbukti memiliki `Internal=true`; semua service yang terhubung diperiksa dan harus tercantum sebagai `lab_target_services` atau worker sandbox ARTEX. Orkestrator tidak boleh terhubung ke jaringan lab.
-- `egress_allowlist`: daftar host/CIDR yang boleh diakses **dari dalam kontainer sandbox**. Ini dicek dua kali: (1) oleh `guardrails.py` sebelum container dijalankan, dan (2) oleh konfigurasi jaringan Docker itu sendiri (defense in depth — jangan andalkan satu lapis saja).
-- `deny_host_network: true`: wajib pada kedua mode. Host networking selalu ditolak. Jaringan lab hanya untuk target lokal yang disebut eksplisit dan internal; jangan gunakan jaringan bridge biasa atau publikasikan port target.
+- `mode: none` (default) menjalankan worker dengan `--network none`.
+- `mode: internal_lab` hanya menerima Docker bridge bernama yang terbukti memiliki `Internal=true`; semua service yang terhubung diperiksa dan harus tercantum sebagai `lab_target_services` atau worker sandbox ARTEX. Orkestrator tidak boleh terhubung ke jaringan lab.
+- `mode: scoped_egress` hanya menerima rules `targets.allowed` bertipe domain/host publik. Literal private, loopback, link-local, reserved, metadata, localhost, `.local`, dan `.internal` ditolak. `egress_allowlist`, bila diisi, harus persis cocok dengan rules `targets.allowed`. **Runtime saat ini belum menyediakan proxy/firewall allowlist**; `sandbox_manager.py` menolak mode ini dengan pesan fail-closed. Jangan menggantinya dengan Docker bridge biasa. Integrasikan dan verifikasi proxy/firewall khusus sebelum mengaktifkannya.
+- `deny_host_network: true`: wajib untuk semua mode. Host networking selalu ditolak. Jaringan lab hanya untuk target lokal yang disebut eksplisit dan internal; jangan publikasikan port target.
+- `HOST_TOOLS_SDK_PATH`: variabel `.env` opsional untuk menunjukkan path absolut SDK yang terlihat oleh Docker daemon saat orchestrator berjalan di Docker/Docker-in-Docker. Eksekusi lokal menggunakan resolusi path repository via `pathlib`.
 
 ### `escalation`
 Dipakai saat circuit breaker trip (lihat `state-contract.md` §2). `pause_and_notify` berarti Intent terkait di-set `BLOCKED` dan sistem **tidak** mencoba "menyelesaikan sendiri" — selalu eskalasi ke manusia untuk kasus ini.

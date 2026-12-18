@@ -53,3 +53,10 @@ Status per 2026-12-17: Fase 0–6 telah diimplementasikan; desain kontrak data &
 ---
 
 **Prinsip pengerjaan**: tiap fase sebaiknya diselesaikan dengan test yang jalan sebelum lanjut ke fase berikutnya — terutama Fase 2 (Guardrails), karena bug di sana berdampak langsung ke keamanan eksekusi.
+
+## Fase 7 — Usability & Extensibility
+- [x] Bind-mount `sandbox_env/tools_sdk/` read-only agar modul SDK baru dapat digunakan tanpa rebuild image
+- [x] Resolusi path lokal lintas Windows/Linux dan override `HOST_TOOLS_SDK_PATH` untuk Docker-in-Docker
+- [x] Profil jaringan `none`, `internal_lab`, dan `scoped_egress` tervalidasi; scoped egress ditolak sampai proxy/firewall allowlist tersedia
+- [x] Onboarding idempotent `--init` dan skrip `setup.ps1`
+- [x] Test untuk bind mount, resolusi path, validasi target scoped egress, dan idempotensi init

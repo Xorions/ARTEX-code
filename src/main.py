@@ -2,10 +2,13 @@
 
 import argparse
 import logging
+import shutil
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+import yaml
 from config.settings import Settings, SettingsError
 from src.agents.graph_workflow import build_workflow
 from src.agents.planner import Planner
@@ -18,6 +21,70 @@ from src.memory.storage import SQLiteStorage
 from src.reporting.report_generator import export_report
 
 LOGGER = logging.getLogger("artex_lite")
+
+
+def initialize_project(root: str | Path, *, force: bool = False) -> list[Path]:
+    """Create onboarding directories and starter files without implicit overwrite.
+
+    Args:
+        root: Project directory where ``.env.example`` and ``config/`` live.
+        force: Replace existing generated `.env` and `config/scope.yaml` files.
+
+    Returns:
+        Paths that were created or replaced. Existing files are preserved unless
+        ``force`` is true; workspace and reports directories are always ensured.
+
+    Raises:
+        FileNotFoundError: If `.env.example` is missing.
+
+    Example:
+        ``changed = initialize_project(Path.cwd())``
+    """
+    project_root = Path(root).expanduser().resolve()
+    for directory in (project_root / "workspace", project_root / "reports", project_root / "config"):
+        directory.mkdir(parents=True, exist_ok=True)
+    env_example = project_root / ".env.example"
+    if not env_example.is_file():
+        raise FileNotFoundError(f"Cannot initialize project: {env_example} is missing")
+    env_path = project_root / ".env"
+    scope_path = project_root / "config" / "scope.yaml"
+    changed: list[Path] = []
+    if force or not env_path.exists():
+        shutil.copyfile(env_example, env_path)
+        changed.append(env_path)
+    if force or not scope_path.exists():
+        today = date.today()
+        scope = {
+            "version": 1,
+            "engagement": {
+                "name": "local-juice-shop-lab",
+                "authorized_by": "replace-with-authorizing-party",
+                "authorization_ref": "docs/lab-authorization.pdf",
+                "start_date": today.isoformat(),
+                "end_date": (today + timedelta(days=30)).isoformat(),
+            },
+            "targets": {
+                "allowed": [{"type": "domain", "value": "juice-shop"}],
+                "denied": [],
+            },
+            "actions": {
+                "allowed": ["recon", "scan", "enum", "verify"],
+                "denied": ["exploit_execute", "dos", "data_exfiltration", "credential_bruteforce_live"],
+            },
+            "http_policy": {"allowed_methods": ["GET", "HEAD", "OPTIONS"],
+                            "follow_redirects": True, "max_redirects": 3},
+            "rate_limits": {"requests_per_second": 2, "max_concurrent_connections": 5},
+            "sandbox_network": {
+                "mode": "internal_lab", "lab_network_name": "artex-lab",
+                "lab_target_services": ["juice-shop"], "egress_allowlist": [],
+                "deny_host_network": True,
+            },
+            "escalation": {"on_circuit_breaker_trip": "pause_and_notify",
+                           "notify_channel": "human-review"},
+        }
+        scope_path.write_text(yaml.safe_dump(scope, sort_keys=False), encoding="utf-8")
+        changed.append(scope_path)
+    return changed
 
 
 def seed_asset_graph_from_scope(scope: dict[str, Any], asset_graph: AssetGraph) -> list[str]:
@@ -109,6 +176,11 @@ def run_application(
     except (ScopeConfigurationError, OSError, ValueError) as exc:
         LOGGER.error("Startup rejected: %s", exc)
         return 2
+    if scope["sandbox_network"].get("mode", "none") == "scoped_egress":
+        LOGGER.error(
+            "Startup rejected: scoped_egress requires an allowlist-enforcing proxy/firewall adapter; "
+            "this build has no adapter and will not use a plain Docker bridge")
+        return 2
 
     iteration_limit = max_iterations if max_iterations is not None else settings.max_iterations
     if not 1 <= iteration_limit <= 1_000:
@@ -132,11 +204,12 @@ def run_application(
             LOGGER.info("Dry run complete; LLM and sandbox were not initialized")
             return 0
 
+        sandbox = sandbox_factory(image=settings.sandbox_image,
+                                 max_output_chars=settings.max_output_chars,
+                                 host_tools_sdk_path=settings.host_tools_sdk_path)
         planner_llm = llm_factory(settings, "planner")
         worker_llm = llm_factory(settings, "worker")
         planner = Planner(planner_llm, asset_graph, exploration_graph, scope)
-        sandbox = sandbox_factory(image=settings.sandbox_image,
-                                 max_output_chars=settings.max_output_chars)
 
         def worker_factory(_: Any) -> Worker:
             """Create a configured Worker sharing run-level resources."""
@@ -168,6 +241,10 @@ def build_argument_parser() -> argparse.ArgumentParser:
     """Create the CLI parser for ARTEX-Lite startup and cycle controls."""
     parser = argparse.ArgumentParser(description="Authorized ARTEX-Lite assessment runner")
     parser.add_argument("--scope", help="scope YAML path (default: SCOPE_PATH or config/scope.yaml)")
+    parser.add_argument("--init", action="store_true",
+                        help="create workspace/reports and missing .env and local-lab scope templates")
+    parser.add_argument("--force", action="store_true",
+                        help="with --init, replace existing .env and config/scope.yaml templates")
     parser.add_argument("--database", help="SQLite database path (default: DATABASE_PATH)")
     parser.add_argument("--max-iterations", type=int, help="maximum Planner/Worker cycles")
     parser.add_argument("--dry-run", action="store_true",
@@ -184,6 +261,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if args.force and not args.init:
+        parser.error("--force is only valid together with --init")
+    if args.init:
+        try:
+            changed = initialize_project(Path.cwd(), force=args.force)
+        except OSError as exc:
+            LOGGER.error("Initialization failed: %s", exc)
+            return 2
+        for path in changed:
+            LOGGER.info("Initialized %s", path)
+        print("Project initialized. Review .env and config/scope.yaml before running.")
+        return 0
     try:
         settings = Settings.from_env()
     except SettingsError as exc:

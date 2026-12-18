@@ -44,7 +44,7 @@ class _Sandbox:
         self.calls: list[str] = []
         self.results = list(results)
 
-    def network_state(self, network_policy=None) -> DockerNetworkState:
+    def network_state(self, network_policy=None, targets=None) -> DockerNetworkState:
         return DockerNetworkState("none", True, (), True)
 
     def run_script(self, script: str, **kwargs: object) -> SimpleNamespace:

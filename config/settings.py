@@ -30,6 +30,7 @@ class Settings:
     max_iterations: int = 10
     scope_path: str = "config/scope.yaml"
     sandbox_image: str = "artex-lite-sandbox:latest"
+    host_tools_sdk_path: str | None = None
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = ".env",
@@ -92,6 +93,7 @@ class Settings:
             max_iterations=integer("MAX_ITERATIONS", 10, 1, 1_000),
             scope_path=value("SCOPE_PATH", "config/scope.yaml") or "config/scope.yaml",
             sandbox_image=value("SANDBOX_IMAGE", "artex-lite-sandbox:latest") or "artex-lite-sandbox:latest",
+            host_tools_sdk_path=value("HOST_TOOLS_SDK_PATH"),
         )
 
     def api_key_for(self, provider: str | None) -> str | None:
