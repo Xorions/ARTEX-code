@@ -1,9 +1,13 @@
 """CLI entry point for validated ARTEX-Lite assessment runs."""
 
 import argparse
+import copy
+import ipaddress
 import logging
+import re
 import shutil
 import sys
+import threading
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -13,7 +17,7 @@ from config.settings import Settings, SettingsError
 from src.agents.graph_workflow import build_workflow
 from src.agents.planner import Planner
 from src.agents.worker import Worker
-from src.harness.guardrails import ScopeConfigurationError, load_scope
+from src.harness.guardrails import ScopeConfigurationError, _target_matches, load_scope
 from src.harness.sandbox_manager import SandboxManager
 from src.memory.asset_graph import AssetGraph
 from src.memory.exploration_graph import ExplorationGraph
@@ -110,6 +114,62 @@ def seed_asset_graph_from_scope(scope: dict[str, Any], asset_graph: AssetGraph) 
     return asset_ids
 
 
+def prepare_run_scope(scope: dict[str, Any], target_filter: str | None = None,
+                      network_profile: str | None = None) -> dict[str, Any]:
+    """Apply only explicitly requested, scope-narrowing controls to a run copy.
+
+    Args:
+        scope: Fully validated active engagement scope.
+        target_filter: Optional single hostname/IP. It must be allowed and not
+            denied by the active rules.
+        network_profile: Optional runtime profile. The only supported change is
+            narrowing an internal lab to `none`; widening requires a scope edit.
+
+    Returns:
+        A deep-copied scope narrowed for the run, leaving the YAML unchanged.
+
+    Raises:
+        ScopeConfigurationError: If a target is outside/denied or the requested
+            network profile broadens scope.
+    """
+    result = copy.deepcopy(scope)
+    if target_filter is not None:
+        candidate = target_filter.strip().lower().rstrip(".")
+        if (not candidate or candidate != target_filter.lower().rstrip(".")
+                or any(char in candidate for char in "/@?#* \t\r\n")):
+            raise ScopeConfigurationError("target must be a plain hostname or IP address")
+        try:
+            ipaddress.ip_address(candidate)
+            target_type = "ip"
+        except ValueError:
+            labels = candidate.split(".")
+            if any(not label or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                   for label in labels):
+                raise ScopeConfigurationError("target must be a plain hostname or IP address")
+            target_type = "domain"
+        if any(_target_matches(candidate, denied) for denied in result["targets"]["denied"]):
+            raise ScopeConfigurationError("target is explicitly denied by scope")
+        if not any(_target_matches(candidate, allowed) for allowed in result["targets"]["allowed"]):
+            raise ScopeConfigurationError("target is outside targets.allowed")
+        result["targets"]["allowed"] = [{"type": target_type, "value": candidate}]
+    if network_profile is not None:
+        current = result["sandbox_network"].get("mode", "none")
+        if network_profile == "scoped_egress":
+            raise ScopeConfigurationError(
+                "scoped_egress requires a verified allowlist-enforcing proxy/firewall runtime")
+        if network_profile == current:
+            return result
+        if network_profile == "none" and current == "internal_lab":
+            result["sandbox_network"].update({
+                "mode": "none", "lab_network_name": None, "lab_target_services": [],
+                "egress_allowlist": [], "deny_host_network": True,
+            })
+        else:
+            raise ScopeConfigurationError(
+                "requested network profile would widen scope; update and validate config/scope.yaml first")
+    return result
+
+
 def create_chat_model(settings: Settings, role: str) -> Any:
     """Build one provider chat model using the selected role configuration.
 
@@ -146,16 +206,22 @@ def run_application(
     dry_run: bool = False,
     max_iterations: int | None = None,
     export_report_path: str | Path | None = None,
+    stop_event: threading.Event | None = None,
+    target_filter: str | None = None,
+    network_profile: str | None = None,
     llm_factory: Callable[[Settings, str], Any] = create_chat_model,
     workflow_builder: Callable[..., Any] = build_workflow,
     storage_factory: Callable[..., SQLiteStorage] = SQLiteStorage,
     sandbox_factory: Callable[..., SandboxManager] = SandboxManager,
+    task: str | None = None,
+    target_url: str | None = None,
 ) -> int:
     """Validate startup, seed memory, and run bounded Planner/Worker cycles.
 
     Scope validation occurs before opening SQLite, seeding assets, constructing
     models, or launching Docker. Dry-run validates scope and seeds the graph,
     but does not construct or invoke LLMs, workers, or sandbox containers.
+    A supplied stop event is checked between complete orchestration cycles.
 
     Args:
         settings: Validated settings loaded from environment and dotenv.
@@ -180,6 +246,11 @@ def run_application(
         LOGGER.error(
             "Startup rejected: scoped_egress requires an allowlist-enforcing proxy/firewall adapter; "
             "this build has no adapter and will not use a plain Docker bridge")
+        return 2
+    try:
+        scope = prepare_run_scope(scope, target_filter, network_profile)
+    except ScopeConfigurationError as exc:
+        LOGGER.error("Run rejected: %s", exc)
         return 2
 
     iteration_limit = max_iterations if max_iterations is not None else settings.max_iterations
@@ -209,7 +280,8 @@ def run_application(
                                  host_tools_sdk_path=settings.host_tools_sdk_path)
         planner_llm = llm_factory(settings, "planner")
         worker_llm = llm_factory(settings, "worker")
-        planner = Planner(planner_llm, asset_graph, exploration_graph, scope)
+        planner = Planner(planner_llm, asset_graph, exploration_graph, scope,
+                          initial_objective=task, target_url=target_url)
 
         def worker_factory(_: Any) -> Worker:
             """Create a configured Worker sharing run-level resources."""
@@ -220,6 +292,9 @@ def run_application(
 
         workflow = workflow_builder(planner, worker_factory)
         for cycle in range(1, iteration_limit + 1):
+            if stop_event is not None and stop_event.is_set():
+                LOGGER.info("Stop requested before cycle %d", cycle)
+                break
             state = workflow.invoke({"worker_results": []})
             intents = state.get("intents", [])
             LOGGER.info("Cycle %d/%d completed with %d Intent(s)", cycle, iteration_limit, len(intents))
@@ -252,6 +327,9 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--export-report", nargs="?", const="reports/artex-report",
                         metavar="BASE_PATH", help="export Markdown and JSON reports (optional base path)")
     parser.add_argument("--verbose", action="store_true", help="enable informational logs")
+    parser.add_argument("--gui", action="store_true", help="serve the local FastAPI dashboard")
+    parser.add_argument("--host", default="127.0.0.1", help="GUI bind address (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8_000, help="GUI port (default: 8000)")
     return parser
 
 
@@ -273,6 +351,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             LOGGER.info("Initialized %s", path)
         print("Project initialized. Review .env and config/scope.yaml before running.")
         return 0
+    if not 1 <= args.port <= 65_535:
+        parser.error("--port must be between 1 and 65535")
     try:
         settings = Settings.from_env()
     except SettingsError as exc:
@@ -282,6 +362,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = _settings_override(settings, scope_path=args.scope)
     if args.database:
         settings = _settings_override(settings, database_path=args.database)
+    if args.gui:
+        if args.dry_run:
+            parser.error("--dry-run is a CLI run option; use the dashboard's dry-run control with --gui")
+        try:
+            import uvicorn
+            from src.web.api import create_app
+        except ImportError as exc:
+            LOGGER.error("GUI dependencies are unavailable: %s", exc)
+            return 2
+        uvicorn.run(create_app(settings=settings, project_root=Path.cwd(),
+                               run_func=run_application, scope_preparer=prepare_run_scope),
+                    host=args.host, port=args.port)
+        return 0
     return run_application(settings, dry_run=args.dry_run,
                            max_iterations=args.max_iterations,
                            export_report_path=args.export_report)

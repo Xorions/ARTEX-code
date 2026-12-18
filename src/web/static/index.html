@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>ARTEX-code · Assessment Console</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    :root { color-scheme: dark; --canvas:#09090b; --panel:#18181b; --line:#27272a; --muted:#a1a1aa; }
+    body { background:var(--canvas); color:#f4f4f5; }
+    .surface { background:var(--panel); border:1px solid var(--line); }
+    .field { background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; }
+    .field:focus { outline:2px solid #71717a; outline-offset:1px; }
+    .nav-item[aria-current="page"] { background:#27272a; color:#fafafa; }
+    .severity-critical,.severity-high { color:#fecaca; background:#3f1d20; }
+    .severity-medium { color:#fde68a; background:#3b3118; }
+    .severity-low { color:#bfdbfe; background:#1e293b; }
+    .severity-info { color:#d4d4d8; background:#27272a; }
+    .status-dot { background:#71717a; }
+    .status-running .status-dot,.status-starting .status-dot { background:#86efac; }
+    .status-stopping .status-dot { background:#fcd34d; }
+    .status-failed .status-dot { background:#fca5a5; }
+    .pulse-dot { animation: pulse 1.8s ease-in-out infinite; }
+    @keyframes pulse { 50% { opacity:.35; } }
+    @media (prefers-reduced-motion: reduce) { .pulse-dot { animation:none; } }
+  </style>
+</head>
+<body class="min-h-screen">
+  <div class="min-h-screen md:flex">
+    <aside class="flex w-full flex-col border-b border-zinc-800 bg-zinc-950 md:fixed md:inset-y-0 md:w-64 md:border-b-0 md:border-r">
+      <div class="flex items-center gap-3 px-5 py-5">
+        <div class="relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-zinc-800">
+          <img id="brand-logo" src="/assets/logo.jpg" alt="ARTEX-code logo" class="h-full w-full object-cover">
+          <svg id="brand-fallback" class="hidden h-6 w-6 text-zinc-200" viewBox="0 0 24 24" fill="none" aria-label="ARTEX-code mark">
+            <path d="M4 18V6l8 8 8-8v12M4 6h4m8 0h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div><div class="font-semibold tracking-tight">ARTEX-code</div><div class="text-xs text-zinc-500">Assessment console</div></div>
+      </div>
+      <nav class="grid grid-cols-2 gap-1 px-3 pb-3 md:block md:space-y-1 md:px-3" aria-label="Dashboard sections">
+        <button class="nav-item flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100" data-tab="overview" aria-current="page"><span>01</span>Overview &amp; Live Feed</button>
+        <button class="nav-item flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100" data-tab="assets"><span>02</span>Assets &amp; Findings</button>
+        <button class="nav-item flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100" data-tab="scope"><span>03</span>Scope Editor</button>
+        <button class="nav-item flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100" data-tab="reports"><span>04</span>Reports</button>
+      </nav>
+      <div class="mt-auto hidden border-t border-zinc-800 px-5 py-4 text-xs text-zinc-500 md:block">Scope-bound · isolated execution</div>
+    </aside>
+
+    <main class="min-w-0 flex-1 px-4 py-5 md:ml-64 md:px-8 md:py-7">
+      <header class="mb-6 flex flex-wrap items-center justify-between gap-3">
+        <div><p class="text-xs font-medium uppercase tracking-[.18em] text-zinc-500">Security operations</p><h1 id="page-title" class="mt-1 text-2xl font-semibold tracking-tight">Overview &amp; Live Feed</h1></div>
+        <div id="run-indicator" class="flex items-center gap-2 rounded-full border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-sm text-zinc-300 status-idle"><span class="status-dot h-2 w-2 rounded-full"></span><span id="run-state">Run: idle</span></div>
+      </header>
+
+      <section class="mb-5 grid grid-cols-2 gap-3 xl:grid-cols-4" aria-label="Key performance indicators">
+        <article class="surface rounded-xl p-4"><p class="text-xs text-zinc-400">Total Assets</p><p id="kpi-assets" class="mt-2 text-2xl font-semibold tabular-nums">—</p></article>
+        <article class="surface rounded-xl p-4"><p class="text-xs text-zinc-400">Total Actions</p><p id="kpi-actions" class="mt-2 text-2xl font-semibold tabular-nums">—</p></article>
+        <article class="surface rounded-xl p-4"><p class="text-xs text-zinc-400">Verified Findings</p><p id="kpi-findings" class="mt-2 text-2xl font-semibold tabular-nums">—</p></article>
+        <article class="surface rounded-xl p-4"><p class="text-xs text-zinc-400">Docker / Network</p><p id="kpi-network" class="mt-2 truncate text-lg font-semibold">—</p></article>
+      </section>
+
+      <section id="tab-overview" class="tab-panel space-y-5">
+      <section class="surface rounded-xl p-4 md:p-5">
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-2"><div><h2 class="font-medium">Run control</h2><p class="text-xs text-zinc-500">Targets and network profiles remain bounded by the active scope.</p></div><span id="scope-indicator" class="text-xs text-zinc-400">Checking scope…</span></div>
+        <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
+          <label class="text-xs text-zinc-400 xl:col-span-2">Target URL / host
+            <input id="target" list="targets" class="field mt-1 w-full rounded-lg px-3 py-2 text-sm" placeholder="Host already in targets.allowed">
+            <datalist id="targets"></datalist>
+          </label>
+          <label class="text-xs text-zinc-400 sm:col-span-2">Task / Objective (optional)
+            <input id="task" maxlength="1000" class="field mt-1 w-full rounded-lg px-3 py-2 text-sm" placeholder="Describe the authorized assessment objective">
+          </label>
+          <label class="text-xs text-zinc-400">Network profile
+            <select id="network-profile" class="field mt-1 w-full rounded-lg px-3 py-2 text-sm"><option value="none">none</option><option value="internal_lab">internal_lab</option><option value="scoped_egress">scoped_egress</option></select>
+          </label>
+          <label class="text-xs text-zinc-400">Planner provider
+            <select id="planner-provider" class="field mt-1 w-full rounded-lg px-3 py-2 text-sm"></select>
+            <span class="mt-1 block text-zinc-500">Planner model</span><input id="planner-model" class="field mt-1 w-full rounded-lg px-3 py-2 text-sm" aria-label="Planner model">
+          </label>
+          <label class="text-xs text-zinc-400">Worker provider
+            <select id="worker-provider" class="field mt-1 w-full rounded-lg px-3 py-2 text-sm"></select>
+            <span class="mt-1 block text-zinc-500">Worker model</span><input id="worker-model" class="field mt-1 w-full rounded-lg px-3 py-2 text-sm" aria-label="Worker model">
+          </label>
+          <div class="flex flex-col justify-end gap-2 xl:col-span-1">
+            <label class="flex items-center gap-2 text-xs text-zinc-400"><input id="dry-run" type="checkbox" checked class="accent-zinc-200"> Dry run</label>
+            <div class="flex gap-2"><button id="start" class="flex-1 rounded-lg bg-zinc-100 px-3 py-2 text-sm font-medium text-zinc-900 hover:bg-white">Start</button><button id="stop" class="rounded-lg border border-zinc-700 px-3 py-2 text-sm hover:bg-zinc-800 disabled:opacity-40">Stop</button></div>
+          </div>
+        </div>
+      </section>
+
+        <article class="surface rounded-xl p-4 md:p-5">
+          <div class="mb-3 flex items-center justify-between"><div><h2 class="font-medium">Live Execution Feed</h2><p class="text-xs text-zinc-500">Planner, Worker, run status, and error events</p></div><button id="clear-feed" class="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs hover:bg-zinc-800">Clear</button></div>
+          <div id="feed" class="h-[420px] overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs leading-6 text-zinc-300" aria-live="polite"></div>
+        </article>
+      </section>
+
+      <section id="tab-assets" class="tab-panel hidden space-y-5">
+        <article class="surface overflow-hidden rounded-xl">
+          <div class="flex items-center justify-between border-b border-zinc-800 px-4 py-3"><div><h2 class="font-medium">Asset inventory</h2><p class="text-xs text-zinc-500">Latest assets stored in SQLite</p></div><button class="refresh-memory rounded-lg border border-zinc-700 px-3 py-1.5 text-xs hover:bg-zinc-800">Refresh</button></div>
+          <div class="overflow-x-auto"><table class="w-full text-left text-sm"><thead class="bg-zinc-950 text-xs text-zinc-400"><tr><th class="px-4 py-3">Type</th><th class="px-4 py-3">Value</th><th class="px-4 py-3">ID</th></tr></thead><tbody id="asset-rows" class="divide-y divide-zinc-800"></tbody></table></div>
+        </article>
+        <article class="surface overflow-hidden rounded-xl">
+          <div class="flex items-center justify-between border-b border-zinc-800 px-4 py-3"><div><h2 class="font-medium">Verified findings</h2><p class="text-xs text-zinc-500">Evidence remains linked to its source ActionLog</p></div><button class="refresh-memory rounded-lg border border-zinc-700 px-3 py-1.5 text-xs hover:bg-zinc-800">Refresh</button></div>
+          <div class="overflow-x-auto"><table class="w-full text-left text-sm"><thead class="bg-zinc-950 text-xs text-zinc-400"><tr><th class="px-4 py-3">Severity</th><th class="px-4 py-3">Finding</th><th class="px-4 py-3">Status</th><th class="px-4 py-3">Source ActionLog</th></tr></thead><tbody id="finding-rows" class="divide-y divide-zinc-800"></tbody></table></div>
+          <div id="finding-detail" class="border-t border-zinc-800 px-4 py-3 text-xs text-zinc-400">Select a finding to view its evidence link.</div>
+        </article>
+        <article class="surface overflow-hidden rounded-xl">
+          <div class="border-b border-zinc-800 px-4 py-3"><h2 class="font-medium">Recent actions</h2></div>
+          <div class="overflow-x-auto"><table class="w-full text-left text-sm"><thead class="bg-zinc-950 text-xs text-zinc-400"><tr><th class="px-4 py-3">Status</th><th class="px-4 py-3">Intent</th><th class="px-4 py-3">ActionLog</th><th class="px-4 py-3">Error</th></tr></thead><tbody id="action-rows" class="divide-y divide-zinc-800"></tbody></table></div>
+        </article>
+      </section>
+
+      <section id="tab-scope" class="tab-panel hidden">
+        <article class="surface rounded-xl p-4 md:p-5">
+          <div class="mb-3 flex flex-wrap items-center justify-between gap-3"><div><h2 class="font-medium">Scope Editor</h2><p class="text-xs text-zinc-500">Edit the scope document as JSON; the API validates it and stores YAML atomically.</p></div><div class="flex gap-2"><button id="load-scope" class="rounded-lg border border-zinc-700 px-3 py-2 text-xs hover:bg-zinc-800">Reload</button><button id="save-scope" class="rounded-lg bg-zinc-100 px-3 py-2 text-xs font-medium text-zinc-900 hover:bg-white">Validate &amp; Save</button></div></div>
+          <textarea id="scope-editor" spellcheck="false" class="field min-h-[520px] w-full rounded-lg p-4 font-mono text-xs leading-5"></textarea>
+          <p id="scope-message" class="mt-3 text-sm text-zinc-400" role="status"></p>
+        </article>
+      </section>
+
+      <section id="tab-reports" class="tab-panel hidden">
+        <article class="surface rounded-xl">
+          <div class="flex items-center justify-between border-b border-zinc-800 px-4 py-4"><div><h2 class="font-medium">Assessment reports</h2><p class="text-xs text-zinc-500">Markdown and JSON reports from reports/ and workspace/</p></div><button id="refresh-reports" class="rounded-lg border border-zinc-700 px-3 py-2 text-xs hover:bg-zinc-800">Refresh</button></div>
+          <div id="reports" class="divide-y divide-zinc-800"></div>
+        </article>
+      </section>
+      <footer class="mt-8 text-xs text-zinc-600">ARTEX-code · Authorized assessments only · Docker host networking is denied</footer>
+    </main>
+  </div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
