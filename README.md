@@ -1,89 +1,103 @@
-# ARTEX-Lite (Code Mode Edition)
+<div align="center">
 
-Remake ringan dari sistem autonomous multi-agent bergaya **ARTEX**, dibangun untuk kebutuhan **authorized security testing / otomasi**. Berbeda dari ARTEX asli, proyek ini **tidak bergantung pada MCP (Model Context Protocol)** — agen AI menulis dan mengeksekusi skrip Python secara langsung di dalam sandbox (paradigma **Code Mode / CodeAct**), sehingga lebih hemat token, cepat, dan fleksibel.
+<img src="docs/assets/logo.png" alt="ARTEX Code Mode Logo" width="140" />
 
-> ⚠️ **Scope & Legalitas**: Proyek ini dirancang khusus untuk pengujian keamanan yang terotorisasi. Setiap run **wajib** memiliki `config/scope.yaml` yang valid dan dokumen otorisasi yang direferensikan di dalamnya. Lihat [`docs/scope-schema.md`](docs/scope-schema.md).
+# ARTEX-code
 
----
+**Autonomous penetration testing powered by CodeAct & LangGraph.**
 
-## 1. Konsep Inti
+Self-hosted, fail-closed multi-agent security framework. A planner strategizes, workers write and execute real Python in isolated Docker sandboxes, and every finding stays bound to the exact `ActionLog` that proves it.
 
-| Konsep | Deskripsi |
-|---|---|
-| **Planner–Worker Pattern** | `Planner Agent` membaca Asset Graph & Exploration Graph, lalu membuat daftar `Intent` (tugas). `Worker Agent` mengeksekusi satu Intent dengan menulis skrip Python yang memanggil `tools_sdk`. |
-| **Dual-Graph Memory** | `Asset Graph` menyimpan target/endpoint/temuan yang berhasil dipetakan. `Exploration Graph` mencatat riwayat aksi (`ActionLog`) agar agen tidak mengulang pekerjaan yang sama. |
-| **Code Mode (pengganti MCP)** | AI tidak diberi puluhan skema tool JSON. AI cukup diberi akses ke `tools_sdk.py` (dengan docstring & type hints jelas) dan menulis skrip Python langsung di sandbox. |
-| **Seed Node** | Sebelum Planner pertama kali jalan, `main.py` otomatis memasukkan target awal dari `scope.yaml` sebagai node pertama di Asset Graph, agar tidak ada cold-start deadlock (Intent butuh `target_asset_id`, tapi graph masih kosong). |
+![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white)
+![LangGraph](https://img.shields.io/badge/LangGraph-0.3.x-1C3C3C?style=flat-square)
+![Docker](https://img.shields.io/badge/Docker-Isolated_Sandbox-2496ED?style=flat-square&logo=docker&logoColor=white)
+![Tests](https://img.shields.io/badge/Tests-98_Passing-2EA043?style=flat-square&logo=pytest&logoColor=white)
+![License](https://img.shields.io/badge/License-MIT-7B2CBF?style=flat-square)
 
-Detail lengkap arsitektur ada di [`docs/architecture.md`](docs/architecture.md).
+<p>
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#security--guardrails">Security</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#roadmap">Roadmap</a>
+</p>
 
----
+</div>
 
-## 2. Struktur Proyek
+ARTEX-code is intended only for authorized security assessments. Every run requires a valid `config/scope.yaml` and the authorization document it references. See [`docs/scope-schema.md`](docs/scope-schema.md) before configuring an engagement.
 
-```
-ARTEX-lite/
-├── .env.example
-├── AGENTS.md                    # Panduan untuk AI coding agent (Codex) yang bekerja di repo ini
-├── pyproject.toml
-├── docker-compose.yml
-├── config/
-│   ├── settings.py
-│   └── scope.yaml
-├── src/
-│   ├── main.py                  # Entry point + Seed Node logic
-│   ├── agents/                  # Planner, Worker, LangGraph workflow
-│   ├── harness/                 # Sandbox manager, output parser, guardrails
-│   ├── memory/                  # Dual-Graph (Asset + Exploration), storage backend
-│   └── prompts/                 # System prompts Planner & Worker
-├── sandbox_env/                 # Isi kontainer Docker (tools_sdk, rust_bins, dll.)
-├── workspace/                   # Volume bersama untuk skrip & output sementara
-├── tests/
-└── docs/                        # Dokumentasi arsitektur & kontrak data (referensi AI agent)
-```
+## Quick start
 
----
+Requirements: Python 3.11+, [`uv`](https://docs.astral.sh/uv/), and Docker.
 
-## 3. Tech Stack
-
-- **Bahasa utama**: Python (orkestrasi agen, harness, SDK tools, parser)
-- **Bahasa pelengkap (opsional)**: Rust — untuk CLI scanner/parser performa tinggi, dipanggil dari skrip Python di sandbox
-- **Orkestrasi & Code Mode**: LangGraph + [`langgraph-codeact`](https://github.com/langchain-ai/langgraph-codeact)
-- **Sandbox**: Docker (jaringan terisolasi, tanpa akses ke host/orchestrator)
-- **Memori/Graph**: SQLite + NetworkX (prototyping) → Neo4j/Memgraph (opsional, fase produksi)
-
----
-
-## 4. Status Proyek
-
-🚧 **Tahap: Scaffolding awal.** Kontrak data (`Intent`, `Finding`, `ActionLog`) dan skema `scope.yaml` sudah dikunci — lihat [`docs/state-contract.md`](docs/state-contract.md) dan [`docs/scope-schema.md`](docs/scope-schema.md). Implementasi kode belum dimulai.
-
-Roadmap tahap berikutnya ada di [`docs/roadmap.md`](docs/roadmap.md).
-
----
-
-## 5. Setup (akan aktif setelah scaffolding kode selesai)
-
-```bash
-cp .env.example .env          # isi API key (Anthropic/OpenAI/Gemini)
-cp config/scope.yaml.example config/scope.yaml   # isi target & batasan yang diotorisasi
+```powershell
+Copy-Item .env.example .env
+# Set the provider API key and model choices in .env.
+uv sync
 docker compose build
-docker compose up
+uv run python -m src.main --dry-run
 ```
 
----
+The checked-in `config/scope.yaml` is a template. Replace its engagement data, target list, and `authorization_ref` with valid authorized values before starting a run. The startup validation fails closed if the authorization file, dates, targets, or network policy are invalid.
 
-## 6. Referensi
+Run a bounded assessment and export Markdown plus JSON reports:
 
-- Cetak biru arsitektur: [BaaRai/ARTEX](https://github.com/BaaRai/ARTEX) (referensi konsep Dual-Graph & Planner-Worker, jangan dimodifikasi langsung)
-- Fondasi Code Mode: [langchain-ai/langgraph-codeact](https://github.com/langchain-ai/langgraph-codeact)
-- Agen pentesting Python serupa: [usestrix/strix](https://github.com/usestrix/strix), [oritera/Cairn](https://github.com/oritera/Cairn), [ahmetdrak/drakben](https://github.com/ahmetdrak/drakben)
+```powershell
+uv run python -m src.main --max-iterations 10 --export-report reports/assessment
+```
 
-## 7. Dokumentasi Lengkap
+The optional report path defaults to `reports/artex-report` when `--export-report` is passed without a path. Use `--scope`, `--database`, and `--verbose` to override the corresponding runtime settings.
 
-| Dokumen | Isi |
-|---|---|
-| [`docs/architecture.md`](docs/architecture.md) | Detail Planner-Worker, Dual-Graph, alur Code Mode |
-| [`docs/state-contract.md`](docs/state-contract.md) | Skema `Intent`, `ActionLog`, `Finding` + aturan circuit breaker |
-| [`docs/scope-schema.md`](docs/scope-schema.md) | Skema `scope.yaml` + urutan evaluasi guardrails |
-| [`docs/roadmap.md`](docs/roadmap.md) | Tahapan implementasi berikutnya |
+## Architecture
+
+The orchestration uses a Planner → Intent → Worker loop. The Planner selects existing target nodes from the Asset Graph. Workers receive the documented Python functions in `sandbox_env/tools_sdk/`, validate generated scripts against scope guardrails, and execute them in short-lived Docker containers.
+
+SQLite backs the dual-graph memory:
+
+- **Asset Graph** stores authorized targets, discovered assets, and findings.
+- **Exploration Graph** stores intents and action history to support anti-loop checks and the repeated-error circuit breaker.
+- Every saved Finding references the `ActionLog` that contains its execution evidence.
+
+See [`docs/architecture.md`](docs/architecture.md), [`docs/state-contract.md`](docs/state-contract.md), and [`docs/roadmap.md`](docs/roadmap.md) for implementation details and data contracts.
+
+## Security & guardrails
+
+- Scope is validated before seeds, models, or sandbox work are initialized. Denied targets and actions always take precedence over allowed rules.
+- The default worker network is Docker `none`. Optional local-lab mode requires a named Docker internal network and explicitly listed target services; host networking is rejected.
+- HTTP methods and redirects are constrained by `http_policy`. Each redirect hop is checked against allowed and denied targets.
+- Sandbox output is truncated before it enters model context. Retries are bounded, and three identical consecutive error signatures block the Intent.
+- Findings require an existing source ActionLog; model output alone cannot create a Finding.
+
+For a local-only test target, Compose provides the opt-in Juice Shop service on an internal network. Configure matching authorized targets and explicit `sandbox_network.mode: internal_lab` settings before use; the service is not exposed through published ports.
+
+## Usage
+
+```text
+ARTEX-code/
+├── config/       # Runtime settings and engagement scope
+├── src/           # Agents, guardrails, sandbox, memory, reporting, CLI
+├── sandbox_env/   # Restricted Docker image and Python Tools SDK
+├── tests/         # Unit and adversarial integration tests
+└── docs/          # Architecture, scope schema, state contract, roadmap
+```
+
+Useful CLI options:
+
+| Option | Purpose |
+| --- | --- |
+| `--dry-run` | Validate scope and seed the graph without initializing LLMs or sandbox work |
+| `--max-iterations N` | Bound Planner/Worker orchestration cycles |
+| `--export-report [BASE_PATH]` | Export Asset Graph, Exploration Graph, and evidence-linked Findings as Markdown and JSON |
+| `--scope PATH` | Select a scope YAML file |
+| `--database PATH` | Select the SQLite database path |
+
+Run the test suite with `uv run pytest`.
+
+## Roadmap
+
+Implementation phases 0–6 are complete. See [`docs/roadmap.md`](docs/roadmap.md) for the delivered components and verification coverage.
+
+## References
+
+- [LangGraph CodeAct](https://github.com/langchain-ai/langgraph-codeact)
+- [Docker Compose networking](https://docs.docker.com/compose/how-tos/networking/)
