@@ -13,6 +13,7 @@ COPY config ./config
 COPY docs ./docs
 COPY src ./src
 COPY sandbox_env ./sandbox_env
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir uv
+RUN uv pip install --system --no-cache .
 
 CMD ["python", "-m", "src.main"]
