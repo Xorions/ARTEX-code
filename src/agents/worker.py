@@ -154,7 +154,8 @@ class Worker:
                                 attempt_number=attempt)
                 self._record_action(result, log)
                 LOGGER.warning("Worker rejected generated script for Intent %s: %s", intent.id, exc)
-                if attempt >= last_attempt:
+                retryable_helper_error = "no utils module exists" in str(exc)
+                if attempt >= last_attempt or not retryable_helper_error:
                     intent.status = IntentStatus.BLOCKED
                     result.reason = str(exc)
                     self._save_intent(intent)
@@ -498,7 +499,7 @@ class Worker:
                 )
             except (KeyError, ValueError, TypeError):
                 continue
-            self.asset_graph.add_finding(finding)
+            finding = self.asset_graph.add_finding(finding)
             saved.append(finding)
         return saved
 

@@ -29,6 +29,7 @@ from src.harness.sandbox_manager import SandboxNetworkStateError
 from src.memory.asset_graph import AssetGraph
 from src.memory.exploration_graph import ExplorationGraph
 from src.memory.storage import SQLiteStorage
+from src.reporting.report_generator import build_report
 from src.telemetry import RunMetrics
 
 
@@ -345,6 +346,42 @@ def test_worker_persists_finding_only_with_action_log_and_exact_evidence(scope: 
     assert saved[0]["source_action_log_id"] == result.actions[0].id
     assert storage.get_action_log(saved[0]["source_action_log_id"]) is not None
     assert saved[0]["data"]["evidence"] == "443/tcp open https"
+
+
+def test_worker_deduplicates_same_finding_across_actions_and_report(scope: dict, memory) -> None:
+    storage, assets, exploration, asset_id = memory
+    first_finding = {"findings": [{
+        "finding_type": "open_port", "severity": "medium", "confidence": "likely",
+        "asset_id": asset_id, "data": {"port": 3000, "evidence": "3000/tcp open"},
+        "evidence": "3000/tcp open",
+    }]}
+    second_finding = {"findings": [{
+        "finding_type": "OPEN_PORT", "severity": "high", "confidence": "certain",
+        "asset_id": asset_id, "data": {"port": "3000", "service": "http", "evidence": "3000/tcp open http"},
+        "evidence": "3000/tcp open http",
+    }]}
+    sandbox = FakeSandbox(_sandbox_result(0, stdout="3000/tcp open"),
+                          _sandbox_result(0, stdout="3000/tcp open http"))
+    first_intent = Intent(type=IntentType.SCAN, objective="Check authorized host",
+                          target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    second_intent = Intent(type=IntentType.SCAN, objective="Verify service on authorized host",
+                           target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+
+    first_result = Worker(FakeLLM("print('scan one')", json.dumps(first_finding)),
+                          assets, exploration, sandbox, scope).run(first_intent)
+    second_result = Worker(FakeLLM("print('scan two')", json.dumps(second_finding)),
+                           assets, exploration, sandbox, scope).run(second_intent)
+
+    saved = storage.list_findings(asset_id)
+    report = build_report(assets, exploration, storage)
+    assert len(first_result.findings) == len(second_result.findings) == 1
+    assert first_result.findings[0].id == second_result.findings[0].id
+    assert len(saved) == report["summary"]["finding_count"] == 1
+    assert saved[0]["severity"] == "high"
+    assert saved[0]["confidence"] == "certain"
+    assert saved[0]["data"]["evidence"] == "3000/tcp open http"
+    assert saved[0]["source_action_log_id"] == first_result.actions[0].id
+    assert storage.get_action_log(saved[0]["source_action_log_id"]) is not None
 
 
 def test_worker_blocks_scope_rejected_target_before_sandbox(scope: dict, memory) -> None:

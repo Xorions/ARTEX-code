@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from src.memory.asset_graph import AssetGraph
+from src.memory.asset_graph import AssetGraph, deduplicate_findings
 from src.memory.exploration_graph import ExplorationGraph
 from src.memory.storage import SQLiteStorage
 
@@ -31,7 +31,7 @@ def build_report(asset_graph: AssetGraph, exploration_graph: ExplorationGraph,
     """
     action_logs = storage.list_action_logs()
     action_by_id = {entry["id"]: entry for entry in action_logs}
-    findings = storage.list_findings()
+    findings = deduplicate_findings(storage.list_findings())
     enriched_findings = []
     for finding in findings:
         source_id = finding.get("source_action_log_id")
