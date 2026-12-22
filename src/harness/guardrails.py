@@ -315,10 +315,16 @@ def evaluate_intent(
     if not any(_target_matches(target, rule) for rule in scope["targets"]["allowed"]):
         return GuardrailDecision(False, 3, "Target does not match targets.allowed", ActionStatus.SCOPE_REJECTED)
     action = intent.type.value
+    allowed_actions = scope["actions"]["allowed"]
+    allowed_text = ", ".join(str(value) for value in allowed_actions) or "(none)"
     if action in scope["actions"]["denied"]:
-        return GuardrailDecision(False, 4, "Action matches actions.denied", ActionStatus.SCOPE_REJECTED)
-    if action not in scope["actions"]["allowed"]:
-        return GuardrailDecision(False, 5, "Action is not listed in actions.allowed", ActionStatus.SCOPE_REJECTED)
+        return GuardrailDecision(False, 4,
+                                 f"Action {action} matches actions.denied; denied actions always win. "
+                                 f"actions.allowed: {allowed_text}", ActionStatus.SCOPE_REJECTED)
+    if action not in allowed_actions:
+        return GuardrailDecision(False, 5,
+                                 f"Action {action} is not listed in actions.allowed; "
+                                 f"allowed actions: {allowed_text}", ActionStatus.SCOPE_REJECTED)
     try:
         validate_http_policy(scope["http_policy"])
         if "http_policy" in intent.constraints:

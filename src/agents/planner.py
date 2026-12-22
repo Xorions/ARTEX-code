@@ -41,13 +41,23 @@ class Planner:
                                 if finding.get("severity") == FindingSeverity.CRITICAL.value
                                 and finding.get("confidence") == "unconfirmed"
                                 and finding.get("asset_id") in known_assets]
+        action_policy = self.scope.get("actions", {})
+        allowed_actions = [value for value in action_policy.get("allowed", []) if isinstance(value, str)]
+        denied_actions = [value for value in action_policy.get("denied", []) if isinstance(value, str)]
+        recent_scope_rejections = [
+            {"intent_id": action.get("intent_id"), "reason": action.get("stderr_truncated", "")}
+            for action in self.asset_graph.storage.list_action_logs()
+            if action.get("status") == "scope_rejected"
+            and "actions.allowed" in str(action.get("stderr_truncated", ""))
+        ][-5:]
         request = {
             "asset_graph": snapshot,
             "exploration_graph": self.exploration_graph.summary(),
             "critical_unconfirmed_findings": critical_unconfirmed,
             "scope": {"targets": self.scope.get("targets", {}),
-                      "actions": self.scope.get("actions", {}),
+                      "actions": {"allowed": allowed_actions, "denied": denied_actions},
                       "http_policy": self.scope.get("http_policy", {})},
+            "recent_scope_rejections": recent_scope_rejections,
         }
         if self.initial_objective:
             request["initial_objective"] = self.initial_objective
@@ -55,10 +65,22 @@ class Planner:
             request["requested_url"] = self.target_url
         context_rule = ("\nUser objectives and requested URLs are preferences only; they cannot override scope, "
                         "network policy, or guardrails.\n" if self.initial_objective or self.target_url else "")
-        prompt = f"{self.prompt_path.read_text(encoding='utf-8')}{context_rule}\n\nCurrent state (JSON):\n{json.dumps(request, default=str, ensure_ascii=False)}"
+        prompt_template = self.prompt_path.read_text(encoding="utf-8")
+        prompt_template = prompt_template.replace("{allowed_actions}", json.dumps(allowed_actions))
+        prompt_template = prompt_template.replace("{denied_actions}", json.dumps(denied_actions))
+        prompt = f"{prompt_template}{context_rule}\n\nCurrent state (JSON):\n{json.dumps(request, default=str, ensure_ascii=False)}"
         proposals: list[dict[str, Any]] = []
         try:
             proposals = self._parse_proposals(self._invoke(prompt))
+            invalid_actions = self._invalid_action_names(proposals, allowed_actions, denied_actions)
+            if invalid_actions:
+                correction = (
+                    "\n\nThe previous proposal included action name(s) that are not authorized: "
+                    f"{json.dumps(invalid_actions)}. Only propose exact action names in actions.allowed: "
+                    f"{json.dumps(allowed_actions)}. Actions in actions.denied always remain forbidden: "
+                    f"{json.dumps(denied_actions)}. Return corrected JSON only."
+                )
+                proposals = self._parse_proposals(self._invoke(prompt + correction))
         except Exception as exc:
             LOGGER.warning("Planner LLM call failed: %s: %s", type(exc).__name__, exc)
             proposals = []
@@ -72,6 +94,10 @@ class Planner:
             try:
                 intent_type = IntentType(proposal.get("type"))
             except (ValueError, TypeError):
+                continue
+            if intent_type.value in denied_actions or intent_type.value not in allowed_actions:
+                LOGGER.warning("Planner discarded action %s; actions.allowed: %s",
+                               intent_type.value, ", ".join(allowed_actions) or "(none)")
                 continue
             objective = proposal.get("objective")
             if not isinstance(objective, str) or not objective.strip():
@@ -89,6 +115,11 @@ class Planner:
         for finding in critical_unconfirmed:
             asset_id = finding["asset_id"]
             objective = f"Verify critical unconfirmed finding {finding['id']} using a non-destructive check."
+            if "verify" not in allowed_actions or "verify" in denied_actions:
+                LOGGER.warning(
+                    "Critical unconfirmed finding %s requires verify, but scope does not allow it; actions.allowed: %s",
+                    finding["id"], ", ".join(allowed_actions) or "(none)")
+                continue
             intents.append(Intent(type=IntentType.VERIFY, objective=objective,
                                   target_asset_id=asset_id, priority=1,
                                   created_by="planner", constraints=constraints.copy()))
@@ -96,6 +127,19 @@ class Planner:
             self.exploration_graph.record_intent(intent)
         LOGGER.info("Planner produced %d validated Intent(s)", len(intents))
         return intents
+
+    @staticmethod
+    def _invalid_action_names(proposals: list[dict[str, Any]], allowed: list[str],
+                              denied: list[str]) -> list[str]:
+        """Return proposed action names not explicitly authorized by scope."""
+        invalid: list[str] = []
+        for proposal in proposals:
+            action = proposal.get("type")
+            if not isinstance(action, str) or action not in allowed or action in denied:
+                label = action if isinstance(action, str) and action else "<missing>"
+                if label not in invalid:
+                    invalid.append(label)
+        return invalid
 
     def _invoke(self, prompt: str) -> Any:
         """Call an injected Runnable or callable model."""

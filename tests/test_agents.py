@@ -130,6 +130,9 @@ def test_planner_worker_normal_flow_and_dynamic_sdk_catalog(
     assert len(sandbox.calls) == 1
     assert sandbox.calls[0]["constraints"] == intent.constraints
     worker_prompt = llm.prompts[1]
+    allowed_actions = '["recon", "scan", "fuzz", "enum", "verify", "exploit_check"]'
+    assert f"The active scope allows exactly these action names: `{allowed_actions}`" in llm.prompts[0]
+    assert f'"allowed_actions": {allowed_actions}' in worker_prompt
     assert "recon.dns_lookup(hostname: str)" in worker_prompt
     assert "Records are deduplicated and sorted" in worker_prompt
     assert "from tools_sdk.recon import dns_lookup" in worker_prompt
@@ -141,6 +144,38 @@ def test_planner_worker_normal_flow_and_dynamic_sdk_catalog(
     assert "Define any small helper functions inline" in worker_prompt
     assert "Import only `json` from the Python standard library" in worker_prompt
     assert storage.get_action_log(result.actions[0].id) is not None
+
+
+def test_planner_reprompts_on_action_outside_dynamic_scope(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    scope["actions"]["allowed"] = ["recon"]
+    llm = FakeLLM(
+        json.dumps({"intents": [{"type": "scan", "objective": "Scan host", "target_asset_id": asset_id}]}),
+        json.dumps({"intents": [{"type": "recon", "objective": "Resolve host", "target_asset_id": asset_id}]}),
+    )
+
+    intents = Planner(llm, assets, exploration, scope).plan()
+
+    assert len(intents) == 1 and intents[0].type is IntentType.RECON
+    assert len(llm.prompts) == 2
+    assert 'not authorized' in llm.prompts[1]
+    assert 'actions.allowed: ["recon"]' in llm.prompts[1]
+
+
+def test_planner_does_not_dispatch_forced_verify_outside_scope(scope: dict, memory, caplog) -> None:
+    _, assets, exploration, asset_id = memory
+    scope["actions"]["allowed"] = ["recon", "scan"]
+    evidence_log = ActionLog(intent_id="prior-intent", script_hash="sha", status=ActionStatus.SUCCESS)
+    exploration.add_action(evidence_log)
+    assets.add_finding(Finding(source_intent_id="prior-intent", source_action_log_id=evidence_log.id,
+                               asset_id=asset_id, finding_type="potential_vuln",
+                               severity=FindingSeverity.CRITICAL, confidence="unconfirmed",
+                               data={"evidence": "observed in sandbox"}))
+
+    intents = Planner(FakeLLM('{"intents": []}'), assets, exploration, scope).plan()
+
+    assert intents == []
+    assert "requires verify, but scope does not allow it" in caplog.text
 
 
 def test_planner_logs_llm_failure(scope: dict, memory, caplog: pytest.LogCaptureFixture) -> None:

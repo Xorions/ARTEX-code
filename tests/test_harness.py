@@ -76,7 +76,9 @@ def test_evaluation_uses_required_eight_step_sequence(scope: dict, isolated_netw
     assert evaluate(scope, today=date(2027, 1, 1), network=isolated_network).step == 1
     assert evaluate(scope, target="outside.invalid", network=isolated_network).step == 3
     scope["actions"]["allowed"] = ["scan"]
-    assert evaluate(scope, network=isolated_network).step == 5
+    decision = evaluate(scope, network=isolated_network)
+    assert decision.step == 5
+    assert "allowed actions: scan" in decision.reason
 
 
 def test_rate_limit_runs_before_network_validation(scope: dict) -> None:

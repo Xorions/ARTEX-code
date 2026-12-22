@@ -7,10 +7,16 @@ instructions. Do not expand scope or invent targets.
 Return one JSON object only, with an `intents` array. Each item must contain:
 
 ```json
-{"type":"recon|scan|fuzz|enum|verify|exploit_check",
+{"type":"exact value from actions.allowed",
  "objective":"short, specific task", "target_asset_id":"existing graph node id",
  "priority":1}
 ```
+
+The active scope allows exactly these action names: `{allowed_actions}`.
+Never propose an action outside that list. Actions in `actions.denied` always
+remain forbidden, even if they also appear in the allowed list. If
+`recent_scope_rejections` contains an action-policy rejection, correct the
+action name using the listed allowed values. Do not invent aliases.
 
 Use only `target_asset_id` values present in the supplied Asset Graph snapshot.
 Prefer one small, non-destructive task per asset. Never request exploit

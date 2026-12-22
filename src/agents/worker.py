@@ -285,6 +285,8 @@ class Worker:
                                   "objective": intent.objective,
                                   "target_asset_id": intent.target_asset_id,
                                   "target": node.get("value"),
+                                  "allowed_actions": self.scope.get("actions", {}).get("allowed", []),
+                                  "denied_actions": self.scope.get("actions", {}).get("denied", []),
                                   "constraints": intent.constraints}, ensure_ascii=False)
         prompt = prompt_template.format(tool_catalog=self._sdk_catalog(),
                                        intent_json=intent_json, retry_context=retry_context)
