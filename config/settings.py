@@ -31,6 +31,7 @@ class Settings:
     scope_path: str = "config/scope.yaml"
     sandbox_image: str = "artex-lite-sandbox:latest"
     host_tools_sdk_path: str | None = None
+    openai_base_url: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = ".env",
@@ -80,6 +81,7 @@ class Settings:
 
         return cls(
             openai_api_key=value("OPENAI_API_KEY"),
+            openai_base_url=value("OPENAI_BASE_URL"),
             anthropic_api_key=value("ANTHROPIC_API_KEY"),
             google_api_key=value("GOOGLE_API_KEY"),
             planner_provider=planner_provider,

@@ -188,6 +188,9 @@ def create_chat_model(settings: Settings, role: str) -> Any:
     try:
         if provider == "openai":
             from langchain_openai import ChatOpenAI
+            base_url = (settings.openai_base_url or "").strip()
+            if base_url:
+                return ChatOpenAI(model=model, api_key=api_key, base_url=base_url, temperature=0)
             return ChatOpenAI(model=model, api_key=api_key, temperature=0)
         if provider == "anthropic":
             from langchain_anthropic import ChatAnthropic

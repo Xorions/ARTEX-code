@@ -8,9 +8,50 @@ import pytest
 import yaml
 
 from config.settings import Settings, SettingsError
-from src.main import initialize_project, main, run_application, seed_asset_graph_from_scope
+from src.main import create_chat_model, initialize_project, main, run_application, seed_asset_graph_from_scope
 from src.memory.asset_graph import AssetGraph
 from src.memory.storage import SQLiteStorage
+
+
+@pytest.mark.parametrize("base_url", [None, "", "  ", "https://gateway.example.test/v1"])
+def test_openai_model_uses_optional_base_url(monkeypatch: pytest.MonkeyPatch, base_url: str | None) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    if base_url is None:
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_BASE_URL", base_url)
+    observed: dict[str, Any] = {}
+
+    def chat_openai(**kwargs):
+        observed.update(kwargs)
+        return "model"
+
+    monkeypatch.setitem(sys.modules, "langchain_openai", SimpleNamespace(ChatOpenAI=chat_openai))
+    settings = Settings.from_env(env_file=None, environ={
+        "OPENAI_API_KEY": "test-key", "PLANNER_PROVIDER": "openai", "PLANNER_MODEL": "test-model",
+        **({"OPENAI_BASE_URL": base_url} if base_url is not None else {}),
+    })
+    assert create_chat_model(settings, "planner") == "model"
+    assert observed == {"model": "test-model", "api_key": "test-key", "temperature": 0,
+                        **({"base_url": base_url.strip()} if base_url and base_url.strip() else {})}
+
+
+def test_openai_base_url_from_dotenv_reaches_model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("OPENAI_API_KEY=test-key\nOPENAI_BASE_URL=https://gateway.example.test/v1\n"
+                        "PLANNER_PROVIDER=openai\nPLANNER_MODEL=test-model\n", encoding="utf-8")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    settings = Settings.from_env(env_file, environ={})
+    observed: dict[str, Any] = {}
+    monkeypatch.setitem(sys.modules, "langchain_openai", SimpleNamespace(ChatOpenAI=lambda **kwargs: observed.update(kwargs)))
+    create_chat_model(settings, "planner")
+    assert observed["base_url"] == "https://gateway.example.test/v1"
+    assert Settings.from_env(env_file, environ={"OPENAI_BASE_URL": "https://override.example.test/v1"}).openai_base_url == "https://override.example.test/v1"
 
 
 def _scope(today: date | None = None) -> dict[str, Any]:
