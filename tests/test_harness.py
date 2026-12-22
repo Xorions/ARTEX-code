@@ -335,6 +335,38 @@ def test_docker_json_errors_include_original_cause(monkeypatch, mode: str) -> No
         manager.network_state(policy)
 
 
+@pytest.mark.parametrize("mode", ["none", "internal_lab"])
+@pytest.mark.parametrize(("stderr", "stdout", "detail"), [
+    ("  daemon unavailable\n", "other output", "daemon unavailable"),
+    ("  \n", "  network not found\n", "network not found"),
+])
+def test_network_inspect_failure_includes_docker_output(monkeypatch, mode, stderr, stdout, detail) -> None:
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run",
+                        lambda *args, **kwargs: SimpleNamespace(returncode=1, stderr=stderr, stdout=stdout))
+    policy = {"mode": mode, "deny_host_network": True, "egress_allowlist": [],
+              "lab_network_name": "artex-lab", "lab_target_services": ["juice-shop"]}
+    with pytest.raises(RuntimeError) as exc:
+        SandboxManager().network_state(policy)
+    assert str(exc.value).endswith(f": {detail}")
+
+
+def test_container_inspect_failure_includes_docker_stderr(monkeypatch) -> None:
+    def fake_run(command, **kwargs):
+        if command[1:3] == ["network", "inspect"]:
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+                "Name": "artex-lab", "Driver": "bridge", "Internal": True,
+                "Containers": {"target-id": {}},
+            }]))
+        return SimpleNamespace(returncode=1, stderr="  No such container: target-id\n", stdout="")
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    policy = {"mode": "internal_lab", "deny_host_network": True, "egress_allowlist": [],
+              "lab_network_name": "artex-lab", "lab_target_services": ["juice-shop"]}
+    with pytest.raises(RuntimeError) as exc:
+        SandboxManager().network_state(policy)
+    assert str(exc.value) == "Unable to verify a service attached to the lab network: No such container: target-id"
+
+
 def test_tools_sdk_path_uses_override_and_local_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     sdk_override = tmp_path / "sdk"
     sdk_override.mkdir()

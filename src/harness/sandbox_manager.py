@@ -100,7 +100,8 @@ class SandboxManager:
                                    capture_output=True, text=True, encoding="utf-8", errors="replace",
                                    timeout=10, check=False)
             if completed.returncode != 0:
-                raise RuntimeError("Unable to inspect Docker's none network")
+                detail = (completed.stderr or "").strip() or (completed.stdout or "").strip()
+                raise RuntimeError(f"Unable to inspect Docker's none network: {detail}")
             try:
                 networks = json.loads(completed.stdout)
                 network = networks[0]
@@ -116,7 +117,8 @@ class SandboxManager:
                                    capture_output=True, text=True, encoding="utf-8", errors="replace",
                                    timeout=10, check=False)
         if completed.returncode != 0:
-            raise RuntimeError("Unable to inspect configured Docker lab network")
+            detail = (completed.stderr or "").strip() or (completed.stdout or "").strip()
+            raise RuntimeError(f"Unable to inspect configured Docker lab network: {detail}")
         try:
             network = json.loads(completed.stdout)[0]
         except (json.JSONDecodeError, IndexError, TypeError) as exc:
@@ -129,7 +131,7 @@ class SandboxManager:
                                      capture_output=True, text=True, encoding="utf-8", errors="replace",
                                      timeout=10, check=False)
             if inspect.returncode != 0:
-                raise RuntimeError("Unable to verify a service attached to the lab network")
+                raise RuntimeError(f"Unable to verify a service attached to the lab network: {(inspect.stderr or '').strip()}")
             try:
                 labels = json.loads(inspect.stdout)[0]["Config"]["Labels"] or {}
             except (json.JSONDecodeError, IndexError, KeyError, TypeError) as exc:
