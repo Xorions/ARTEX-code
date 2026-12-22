@@ -1,6 +1,6 @@
 # Roadmap Implementasi
 
-Status per 2026-12-17: Fase 0–6 telah diimplementasikan; desain kontrak data & scope tetap mengacu pada `state-contract.md` dan `scope-schema.md`.
+Status per 2026-12-18: Fase 0–8 telah diimplementasikan; desain kontrak data & scope tetap mengacu pada `state-contract.md` dan `scope-schema.md`.
 
 ## Fase 0 — Fondasi (saat ini)
 - [x] Kunci skema `Intent`, `ActionLog`, `Finding`
@@ -60,3 +60,9 @@ Status per 2026-12-17: Fase 0–6 telah diimplementasikan; desain kontrak data &
 - [x] Profil jaringan `none`, `internal_lab`, dan `scoped_egress` tervalidasi; scoped egress ditolak sampai proxy/firewall allowlist tersedia
 - [x] Onboarding idempotent `--init` dan skrip `setup.ps1`
 - [x] Test untuk bind mount, resolusi path, validasi target scoped egress, dan idempotensi init
+
+## Fase 8 — Web GUI
+- [x] FastAPI REST API untuk status, scope tervalidasi, run background, reports, dan memory summary
+- [x] WebSocket log streaming dan dashboard statis tanpa build step frontend
+- [x] CLI `--gui`, `--host`, dan `--port` tanpa mengubah perilaku default `python -m src.main`
+- [x] TestClient coverage untuk status, scope PUT, memory, reports, background start/stop, dan streaming

@@ -11,7 +11,7 @@ Self-hosted, fail-closed multi-agent security framework. A planner strategizes, 
 ![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white)
 ![LangGraph](https://img.shields.io/badge/LangGraph-0.3.x-1C3C3C?style=flat-square)
 ![Docker](https://img.shields.io/badge/Docker-Isolated_Sandbox-2496ED?style=flat-square&logo=docker&logoColor=white)
-![Tests](https://img.shields.io/badge/Tests-107_Passing-2EA043?style=flat-square&logo=pytest&logoColor=white)
+![Tests](https://img.shields.io/badge/Tests-119_Passing-2EA043?style=flat-square&logo=pytest&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-7B2CBF?style=flat-square)
 
 <p>
@@ -51,6 +51,14 @@ uv run python -m src.main --max-iterations 10 --export-report reports/assessment
 ```
 
 The optional report path defaults to `reports/artex-report` when `--export-report` is passed without a path. Use `--scope`, `--database`, and `--verbose` to override the corresponding runtime settings.
+
+Start the web dashboard without changing the existing CLI run mode:
+
+```powershell
+uv run python -m src.main --gui
+```
+
+The dashboard binds to `127.0.0.1:8000` by default. Override the bind address with `--host` and `--port` when needed. The GUI exposes scope controls and report/memory data, so bind it only on a trusted interface.
 
 ## Architecture
 
@@ -100,7 +108,7 @@ Run the test suite with `uv run pytest`.
 
 ## Roadmap
 
-Implementation phases 0–6 are complete. See [`docs/roadmap.md`](docs/roadmap.md) for the delivered components and verification coverage.
+Implementation phases 0–8 are complete. See [`docs/roadmap.md`](docs/roadmap.md) for the delivered components and verification coverage.
 
 ## References
 
