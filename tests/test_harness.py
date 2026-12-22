@@ -238,6 +238,7 @@ def test_sandbox_manager_reports_isolated_network_and_builds_restricted_run(monk
 
     def fake_run(command, **kwargs):
         if command[1:3] == ["network", "inspect"]:
+            assert kwargs["encoding"] == "utf-8" and kwargs["errors"] == "replace"
             return SimpleNamespace(returncode=0, stdout='[{"Name":"none","Driver":"null"}]', stderr="")
         observed["command"] = command
         observed["input"] = kwargs["input"]
@@ -286,6 +287,8 @@ def test_sandbox_manager_inspects_internal_lab_before_launch(monkeypatch, tmp_pa
 
     def fake_run(command, **kwargs):
         observed.append(command)
+        if command[1] in {"network", "inspect"}:
+            assert kwargs["encoding"] == "utf-8" and kwargs["errors"] == "replace"
         if command[1:3] == ["network", "inspect"]:
             return SimpleNamespace(returncode=0, stdout=json_module.dumps([{
                 "Name": "artex-lab", "Driver": "bridge", "Internal": True,
@@ -310,6 +313,26 @@ def test_sandbox_manager_inspects_internal_lab_before_launch(monkeypatch, tmp_pa
     launch = observed[-1]
     assert launch[launch.index("--network") + 1] == "artex-lab"
     assert launch[launch.index("--label") + 1] == "artex.role=sandbox"
+
+
+@pytest.mark.parametrize("mode", ["none", "internal_lab", "labels"])
+def test_docker_json_errors_include_original_cause(monkeypatch, mode: str) -> None:
+    def fake_run(command, **kwargs):
+        assert kwargs["encoding"] == "utf-8" and kwargs["errors"] == "replace"
+        if mode == "labels" and command[1:3] == ["network", "inspect"]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{
+                "Name": "artex-lab", "Driver": "bridge", "Internal": True,
+                "Containers": {"target-id": {}},
+            }]))
+        return SimpleNamespace(returncode=0, stdout="not valid JSON")
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    manager = SandboxManager()
+    policy = {"mode": "none", "deny_host_network": True, "egress_allowlist": []}
+    if mode != "none":
+        policy.update(mode="internal_lab", lab_network_name="artex-lab", lab_target_services=["juice-shop"])
+    with pytest.raises(RuntimeError, match="Expecting value: line 1 column 1"):
+        manager.network_state(policy)
 
 
 def test_tools_sdk_path_uses_override_and_local_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

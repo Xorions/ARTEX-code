@@ -93,14 +93,14 @@ class SandboxManager:
                 "plain Docker bridge networking is not permitted")
         if policy["mode"] == "none":
             completed = subprocess.run([self.docker_binary, "network", "inspect", "none"],
-                                   capture_output=True, text=True, timeout=10, check=False)
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False)
             if completed.returncode != 0:
                 raise RuntimeError("Unable to inspect Docker's none network")
             try:
                 networks = json.loads(completed.stdout)
                 network = networks[0]
             except (json.JSONDecodeError, IndexError, TypeError) as exc:
-                raise RuntimeError("Docker returned an invalid none-network inspection") from exc
+                raise RuntimeError(f"Docker returned an invalid none-network inspection: {exc}") from exc
             if network.get("Name") != "none" or network.get("Driver") != "null":
                 raise RuntimeError("Docker none network is not the isolated null network")
             return DockerNetworkState(network_mode="none", deny_host_network=True,
@@ -108,25 +108,25 @@ class SandboxManager:
 
         network_name = policy["lab_network_name"]
         completed = subprocess.run([self.docker_binary, "network", "inspect", network_name],
-                                   capture_output=True, text=True, timeout=10, check=False)
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False)
         if completed.returncode != 0:
             raise RuntimeError("Unable to inspect configured Docker lab network")
         try:
             network = json.loads(completed.stdout)[0]
         except (json.JSONDecodeError, IndexError, TypeError) as exc:
-            raise RuntimeError("Docker returned an invalid lab-network inspection") from exc
+            raise RuntimeError(f"Docker returned an invalid lab-network inspection: {exc}") from exc
         if network.get("Name") != network_name or network.get("Driver") != "bridge" or network.get("Internal") is not True:
             raise RuntimeError("Lab network must be the configured internal Docker bridge")
         connected_services: list[str] = []
         for container_id in (network.get("Containers") or {}):
             inspect = subprocess.run([self.docker_binary, "inspect", container_id],
-                                     capture_output=True, text=True, timeout=10, check=False)
+                                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False)
             if inspect.returncode != 0:
                 raise RuntimeError("Unable to verify a service attached to the lab network")
             try:
                 labels = json.loads(inspect.stdout)[0]["Config"]["Labels"] or {}
             except (json.JSONDecodeError, IndexError, KeyError, TypeError) as exc:
-                raise RuntimeError("Docker returned invalid labels for a lab-network container") from exc
+                raise RuntimeError(f"Docker returned invalid labels for a lab-network container: {exc}") from exc
             service = labels.get("com.docker.compose.service")
             role = labels.get("artex.role")
             if service:
