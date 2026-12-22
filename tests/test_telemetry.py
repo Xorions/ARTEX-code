@@ -16,6 +16,15 @@ from src.telemetry import RunMetrics, invoke_with_usage, token_usage
     (SimpleNamespace(usage_metadata=SimpleNamespace(prompt_token_count=5, candidates_token_count=2,
                                                     total_token_count=9)),
      {"input_tokens": 5, "output_tokens": 2, "total_tokens": 9}),
+    (SimpleNamespace(usage_metadata=None, response_metadata={"usage_metadata": {
+        "prompt_token_count": 11, "candidates_token_count": 4, "total_token_count": 18}}),
+     {"input_tokens": 11, "output_tokens": 4, "total_tokens": 18}),
+    (SimpleNamespace(usage_metadata={"input_tokens": 12}, response_metadata={"usage_metadata": {
+        "prompt_token_count": 11, "candidates_token_count": 4, "total_token_count": 19}}),
+     {"input_tokens": 12, "output_tokens": 4, "total_tokens": 19}),
+    ({"usage_metadata": {}, "response_metadata": {"usage_metadata": {
+        "prompt_token_count": 0, "candidates_token_count": 2, "total_token_count": 2}}},
+     {"input_tokens": 0, "output_tokens": 2, "total_tokens": 2}),
     ("plain response", None),
     (SimpleNamespace(usage_metadata={"input_tokens": -1, "output_tokens": True}), None),
 ])

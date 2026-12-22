@@ -20,30 +20,33 @@ def _mapping(value: Any) -> dict[str, Any]:
 
 
 def token_usage(response: Any) -> dict[str, int] | None:
-    """Normalize common LangChain and provider usage metadata without estimating tokens."""
+    """Normalize usage, filling missing fields from provider metadata when available."""
     candidates = [getattr(response, "usage_metadata", None)]
     metadata = getattr(response, "response_metadata", None)
-    if isinstance(metadata, dict):
-        candidates.extend(metadata.get(key) for key in ("token_usage", "usage", "usage_metadata"))
     if isinstance(response, dict):
-        candidates.extend(response.get(key) for key in ("usage_metadata", "usage", "token_usage"))
+        candidates.append(response.get("usage_metadata"))
+        metadata = response.get("response_metadata")
+    if isinstance(metadata, dict):
+        candidates.extend(metadata.get(key) for key in ("usage_metadata", "token_usage", "usage"))
+    if isinstance(response, dict):
+        candidates.extend(response.get(key) for key in ("usage", "token_usage"))
     aliases = {"input_tokens": ("input_tokens", "prompt_tokens", "prompt_token_count"),
                "output_tokens": ("output_tokens", "completion_tokens", "candidates_token_count"),
                "total_tokens": ("total_tokens", "total_token_count")}
+    usage: dict[str, int] = {}
     for candidate in candidates:
         data = _mapping(candidate)
-        usage = {}
         for name, keys in aliases.items():
+            if name in usage:
+                continue
             for key in keys:
                 count = data.get(key)
                 if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
                     usage[name] = count
                     break
-        if "input_tokens" in usage and "output_tokens" in usage:
-            usage.setdefault("total_tokens", usage["input_tokens"] + usage["output_tokens"])
-        if usage:
-            return usage
-    return None
+    if "input_tokens" in usage and "output_tokens" in usage:
+        usage.setdefault("total_tokens", usage["input_tokens"] + usage["output_tokens"])
+    return usage or None
 
 
 class RunMetrics:

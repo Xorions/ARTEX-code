@@ -152,7 +152,8 @@ def test_planner_and_worker_record_all_model_usage(scope: dict, memory) -> None:
     llm = FakeLLM(
         SimpleNamespace(content={"intents": [{"type": "recon", "objective": "Review host",
                                             "target_asset_id": asset_id}]}, usage_metadata=usage),
-        SimpleNamespace(content="print('evidence')", usage_metadata=usage),
+        SimpleNamespace(content="print('evidence')", usage_metadata=None, response_metadata={"usage_metadata": {
+            "prompt_token_count": 5, "candidates_token_count": 2, "total_token_count": 7}}),
         SimpleNamespace(content={"findings": []}, usage_metadata=usage),
     )
     metrics.start_cycle(1)
