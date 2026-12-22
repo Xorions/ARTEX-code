@@ -1,6 +1,7 @@
 """FastAPI endpoint tests using temporary project state and TestClient."""
 
 import logging
+import json
 import threading
 import time
 from datetime import date, timedelta
@@ -228,6 +229,58 @@ def test_background_failure_is_failed_even_when_stop_was_requested() -> None:
     state = controller.snapshot()
     assert state["status"] == "failed" and state["exit_code"] == 1
     assert state["error"]
+
+
+@pytest.mark.parametrize(("outcome", "status"), [(0, "completed"), (1, "failed"), ("exception", "failed")])
+def test_web_run_exports_latest_memory_on_completion(tmp_path: Path, outcome, status: str) -> None:
+    _, settings = _project(tmp_path)
+    workspace = tmp_path / "workspace"
+    (workspace / "live-report.md").write_text("stale", encoding="utf-8")
+    (workspace / "live-report.json").write_text("{}", encoding="utf-8")
+
+    def run(config: Settings, **kwargs: Any) -> int:
+        with SQLiteStorage(config.database_path) as storage:
+            AssetGraph(storage).upsert_node("host", "latest.example.test")
+            storage.save_action_log(ActionLog(intent_id="latest", script_hash="hash", status=ActionStatus.ERROR))
+        if outcome == "exception":
+            raise RuntimeError("run failed")
+        return outcome
+
+    app = create_app(settings, tmp_path, run_func=run)
+    with TestClient(app) as client:
+        assert client.post("/api/runs/start", json={"dry_run": True}).status_code == 202
+        thread = app.state.run_controller._thread
+        assert thread is not None
+        thread.join(timeout=5)
+        state = client.get("/api/status").json()["run"]
+        assert state["status"] == status
+        report = client.get("/api/reports/live-report.json").json()
+        assert report["summary"]["asset_count"] == 1
+        assert report["summary"]["action_count"] == 1
+        assert report["assets"]["nodes"][0]["value"] == "latest.example.test"
+        assert "latest.example.test" in client.get("/api/reports/live-report.md").text
+        assert {item["filename"] for item in client.get("/api/reports").json()["reports"]} == {
+            "live-report.md", "live-report.json",
+        }
+    assert json.loads((workspace / "live-report.json").read_text(encoding="utf-8")) == report
+
+
+def test_report_export_failure_is_visible_in_run_status(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _, settings = _project(tmp_path)
+
+    def fail_export(*args, **kwargs):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr("src.web.api.export_report", fail_export)
+    app = create_app(settings, tmp_path, run_func=lambda *args, **kwargs: 0)
+    with TestClient(app) as client:
+        assert client.post("/api/runs/start", json={"dry_run": True}).status_code == 202
+        thread = app.state.run_controller._thread
+        assert thread is not None
+        thread.join(timeout=5)
+        state = client.get("/api/status").json()["run"]
+    assert state["status"] == "failed" and state["exit_code"] != 0
+    assert "disk unavailable" in state["error"]
 
 
 def test_websocket_rejects_cross_origin_browser_connections(tmp_path: Path) -> None:

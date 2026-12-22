@@ -7,6 +7,7 @@ import os
 import ipaddress
 import re
 import subprocess
+import tempfile
 import threading
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -23,7 +24,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from config.settings import Settings, SettingsError
 from src.harness.guardrails import ScopeConfigurationError, _target_matches, load_scope
+from src.memory.asset_graph import AssetGraph
+from src.memory.exploration_graph import ExplorationGraph
 from src.memory.storage import SQLiteStorage
+from src.reporting.report_generator import export_report
 
 LOGGER = logging.getLogger("artex_lite.web")
 DEFAULT_RUN_OBJECTIVE = "Perform a bounded, non-destructive assessment of the authorized targets."
@@ -133,8 +137,9 @@ class LogBroker(logging.Handler):
 class RunController:
     """Run at most one orchestration thread and expose a cooperative stop."""
 
-    def __init__(self, run_func: Callable[..., int]) -> None:
+    def __init__(self, run_func: Callable[..., int], on_finish: Callable[[], None] | None = None) -> None:
         self.run_func = run_func
+        self.on_finish = on_finish
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
@@ -221,6 +226,14 @@ class RunController:
         except Exception as exc:  # Defensive boundary for background thread failures.
             LOGGER.exception("Run %s failed unexpectedly", self._state["run_id"])
             exit_code, error = 1, f"{type(exc).__name__}: {exc}"
+        if self.on_finish is not None and (exit_code != 0 or not self._stop_event.is_set()):
+            try:
+                self.on_finish()
+            except Exception as exc:
+                LOGGER.exception("Unable to export live report for run %s", self._state["run_id"])
+                exit_code = exit_code or 1
+                report_error = f"Live report export failed: {type(exc).__name__}: {exc}"
+                error = f"{error}. {report_error}" if error else report_error
         with self._lock:
             stopped = self._stop_event.is_set()
             self._state.update({
@@ -260,7 +273,21 @@ def create_app(settings: Settings | None = None, project_root: str | Path | None
         scope_preparer = scope_preparer or prepare_run_scope
     root = Path(project_root or Path.cwd()).expanduser().resolve()
     app_settings = settings or Settings.from_env()
-    controller = RunController(run_func)
+    def publish_live_report() -> None:
+        """Export the latest persisted memory after a Web GUI run finishes."""
+        if app_settings.database_path == ":memory:":
+            raise ValueError("Live report requires a file-backed SQLite database")
+        path = database_path()
+        output = root / "workspace"
+        output.mkdir(parents=True, exist_ok=True)
+        with SQLiteStorage(path) as storage, tempfile.TemporaryDirectory(dir=output) as staging:
+            markdown, json_path = export_report(AssetGraph(storage), ExplorationGraph(storage), storage,
+                                                Path(staging) / "live-report")
+            os.replace(markdown, output / "live-report.md")
+            os.replace(json_path, output / "live-report.json")
+        LOGGER.info("Updated live reports in %s", output)
+
+    controller = RunController(run_func, on_finish=publish_live_report)
     logs = LogBroker()
     app_logger = logging.getLogger("artex_lite")
     app_logger.addHandler(logs)

@@ -4,6 +4,7 @@ const $ = (id) => document.getElementById(id);
 const providerNames = ["openai", "anthropic", "google_genai"];
 const activeRunStates = new Set(["starting", "running", "stopping"]);
 let latestMemory = { assets: [], actions: [], findings: [] };
+let lastRunCompletion = null;
 let controlsInitialized = false;
 let targetInitialized = false;
 
@@ -51,6 +52,14 @@ function fillProviderSelect(id, selected) {
 async function refreshStatus() {
   try {
     const data = await request("/api/status");
+    if (["completed", "failed"].includes(data.run?.status)) {
+      const completion = `${data.run.run_id}:${data.run.status}`;
+      if (completion !== lastRunCompletion) {
+        refreshReports();
+        refreshMemory();
+        lastRunCompletion = completion;
+      }
+    }
     setRunIndicator(data.run);
     $("scope-indicator").textContent = data.configuration_valid
       ? "Scope valid" : `Scope invalid · ${data.configuration_error || "check scope.yaml"}`;
