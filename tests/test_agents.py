@@ -1,6 +1,7 @@
 """Unit tests for Planner, Worker, and the LangGraph workflow."""
 
 import json
+import logging
 import hashlib
 import sys
 import types
@@ -128,6 +129,15 @@ def test_planner_worker_normal_flow_and_dynamic_sdk_catalog(
     assert "recon.dns_lookup(hostname: str)" in worker_prompt
     assert "Records are deduplicated and sorted" in worker_prompt
     assert storage.get_action_log(result.actions[0].id) is not None
+
+
+
+def test_planner_logs_llm_failure(scope: dict, memory, caplog: pytest.LogCaptureFixture) -> None:
+    _, assets, exploration, _ = memory
+    with caplog.at_level(logging.WARNING, logger="artex_lite.planner"):
+        intents = Planner(FakeLLM(RuntimeError("provider unavailable")), assets, exploration, scope).plan()
+    assert intents == []
+    assert "Planner LLM call failed: RuntimeError: provider unavailable" in caplog.text
 
 
 def test_planner_forces_verify_for_critical_unconfirmed_finding(

@@ -56,7 +56,8 @@ class Planner:
         proposals: list[dict[str, Any]] = []
         try:
             proposals = self._parse_proposals(self._invoke(prompt))
-        except Exception:
+        except Exception as exc:
+            LOGGER.warning("Planner LLM call failed: %s: %s", type(exc).__name__, exc)
             proposals = []
         constraints = scope_constraints_snapshot(self.scope)
         intents: list[Intent] = []
