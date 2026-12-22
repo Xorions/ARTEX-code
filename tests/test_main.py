@@ -203,6 +203,25 @@ def test_cli_dry_run_flag_is_forwarded_without_model_initialization(
     assert observed["settings"].database_path == str(tmp_path / "override.sqlite")
 
 
+def test_cli_gui_flag_starts_uvicorn_with_requested_address(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import sys
+    import types
+
+    settings = _settings(tmp_path / "scope.yaml", tmp_path / "memory.sqlite")
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls: settings))
+    app_module = types.ModuleType("src.web.api")
+    app_module.create_app = lambda **kwargs: {"app": kwargs}
+    uvicorn_module = types.ModuleType("uvicorn")
+    invoked: dict[str, Any] = {}
+    uvicorn_module.run = lambda app, **kwargs: invoked.update(app=app, **kwargs)
+    monkeypatch.setitem(sys.modules, "src.web.api", app_module)
+    monkeypatch.setitem(sys.modules, "uvicorn", uvicorn_module)
+
+    assert main(["--gui", "--host", "127.0.0.1", "--port", "8123"]) == 0
+    assert invoked["host"] == "127.0.0.1" and invoked["port"] == 8123
+    assert invoked["app"]["app"]["settings"] is settings
+
+
 def test_non_dry_run_uses_bounded_workflow_cycles(tmp_path: Path) -> None:
     scope_path = _write_valid_scope(tmp_path)
     database_path = tmp_path / "run.sqlite"
