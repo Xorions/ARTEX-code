@@ -18,7 +18,7 @@ from src.agents.state import ActionLog, ActionStatus, Finding, FindingSeverity, 
 from src.memory.asset_graph import AssetGraph
 from src.memory.exploration_graph import ExplorationGraph
 from src.memory.storage import SQLiteStorage
-from src.web.api import create_app
+from src.web.api import RunController, StartRunRequest, create_app
 
 
 def _scope() -> dict[str, Any]:
@@ -209,6 +209,25 @@ def test_background_start_and_stop_are_cooperative_and_stream_logs(tmp_path: Pat
         assert stop_observed.is_set()
         assert client.get("/api/status").json()["run"]["status"] == "stopped"
     assert observed["target_filter"] == "api.example.test"
+
+
+def test_background_failure_is_failed_even_when_stop_was_requested() -> None:
+    started = threading.Event()
+
+    def run(_settings: Settings, *, stop_event: threading.Event, **kwargs: Any) -> int:
+        started.set()
+        assert stop_event.wait(timeout=3)
+        return 1
+
+    controller = RunController(run)
+    controller.start(Settings(), StartRunRequest(dry_run=True))
+    assert started.wait(timeout=2)
+    controller.stop()
+    assert controller._thread is not None
+    controller._thread.join(timeout=3)
+    state = controller.snapshot()
+    assert state["status"] == "failed" and state["exit_code"] == 1
+    assert state["error"]
 
 
 def test_websocket_rejects_cross_origin_browser_connections(tmp_path: Path) -> None:

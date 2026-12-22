@@ -5,8 +5,10 @@ import ast
 import importlib
 import inspect
 import json
+import logging
 import pkgutil
 import re
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,8 +27,12 @@ from src.agents.state import (
 from src.harness.guardrails import evaluate_intent, scope_constraints_snapshot
 from src.harness.guardrails import _target_matches
 from src.harness.output_parser import error_signature, parse_outputs
+from src.harness.sandbox_manager import SandboxNetworkStateError
 from src.memory.asset_graph import AssetGraph
 from src.memory.exploration_graph import ExplorationGraph
+
+LOGGER = logging.getLogger("artex_lite.worker")
+SANDBOX_NETWORK_SIGNATURE = "RuntimeError:sandbox.network_state"
 
 
 @dataclass
@@ -37,6 +43,7 @@ class WorkerResult:
     actions: list[ActionLog] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
     reason: str | None = None
+    fatal_error: str | None = None
 
 
 class Worker:
@@ -56,6 +63,7 @@ class Worker:
         max_output_chars: int = 2_000,
         rate_limiter: Any = None,
         prompt_path: str | Path | None = None,
+        fatal_event: threading.Event | None = None,
     ) -> None:
         """Bind injected model, memory, sandbox, current scope, and settings."""
         self.llm = llm
@@ -72,6 +80,7 @@ class Worker:
         self.max_retries = max_retries
         self.max_output_chars = max_output_chars
         self.rate_limiter = rate_limiter
+        self.fatal_event = fatal_event
         self.prompt_path = Path(prompt_path) if prompt_path else Path(__file__).parents[1] / "prompts" / "worker_prompt.md"
 
     def run(self, intent: Intent) -> WorkerResult:
@@ -101,6 +110,7 @@ class Worker:
             return result
         target_node = self.asset_graph.get_node(intent.target_asset_id) or {}
         target = str(target_node.get("value", ""))
+        LOGGER.info("Worker processing Intent %s for asset %s", intent.id, intent.target_asset_id)
         retry_context = "None. This is the initial attempt."
         last_attempt = min(intent.max_retries, self.max_retries, 3) + 1
 
@@ -112,6 +122,10 @@ class Worker:
             return result
 
         for attempt in range(first_attempt, last_attempt + 1):
+            if self.fatal_event is not None and self.fatal_event.is_set():
+                return self._block_environment(result, "Another worker reported a sandbox network failure")
+            LOGGER.info("Worker generating script for Intent %s (attempt %d/%d)",
+                        intent.id, attempt, last_attempt)
             try:
                 script = self._generate_script(intent, retry_context)
             except Exception as exc:
@@ -136,6 +150,7 @@ class Worker:
                                 stderr_truncated=str(exc)[-self.max_output_chars:],
                                 attempt_number=attempt)
                 self._record_action(result, log)
+                LOGGER.warning("Worker rejected script for Intent %s by scope policy", intent.id)
                 intent.status = IntentStatus.BLOCKED
                 result.reason = str(exc)
                 self._save_intent(intent)
@@ -145,18 +160,25 @@ class Worker:
                 actual_network = self.sandbox_manager.network_state(
                     intent.constraints["sandbox_network"], intent.constraints["targets"])
             except Exception as exc:
+                if self.fatal_event is not None:
+                    self.fatal_event.set()
                 log = ActionLog(intent_id=intent.id, script_hash=script_hash, tools_used=tools_used,
                                 status=ActionStatus.ERROR,
-                                error_signature=f"{type(exc).__name__}:sandbox.network_state",
+                                error_signature=SANDBOX_NETWORK_SIGNATURE,
                                 stderr_truncated=str(exc)[-2000:], attempt_number=attempt)
                 self._record_action(result, log)
-                intent.status = IntentStatus.BLOCKED
-                result.reason = "Unable to verify isolated Docker network configuration"
-                self._save_intent(intent)
-                return result
+                return self._block_environment(result, f"Unable to verify isolated Docker network: {exc}")
             decision = evaluate_intent(intent, target, self.scope, actual_network,
                                        rate_limiter=self.rate_limiter)
             if not decision.allowed:
+                if decision.step == 7:
+                    if self.fatal_event is not None:
+                        self.fatal_event.set()
+                    log = ActionLog(intent_id=intent.id, script_hash=script_hash, tools_used=tools_used,
+                                    status=ActionStatus.ERROR, error_signature=SANDBOX_NETWORK_SIGNATURE,
+                                    stderr_truncated=decision.reason[-self.max_output_chars:], attempt_number=attempt)
+                    self._record_action(result, log)
+                    return self._block_environment(result, decision.reason)
                 log = ActionLog(intent_id=intent.id, script_hash=script_hash, tools_used=tools_used,
                                 status=decision.action_status or ActionStatus.SCOPE_REJECTED,
                                 stderr_truncated=decision.reason[-2000:], attempt_number=attempt)
@@ -168,12 +190,19 @@ class Worker:
             intent.retry_count = attempt - 1
             intent.updated_at = datetime.now(timezone.utc)
             self._save_intent(intent)
+            if self.fatal_event is not None and self.fatal_event.is_set():
+                return self._block_environment(result, "Another worker reported a sandbox network failure")
+            network_failure = False
             try:
                 execution = self.sandbox_manager.run_script(
                     script, timeout_seconds=self.timeout_seconds,
                     constraints=intent.constraints,
                 )
             except Exception as exc:
+                network_failure = isinstance(exc, SandboxNetworkStateError) or self._is_network_error(
+                    f"{type(exc).__name__}: {exc}")
+                if network_failure and self.fatal_event is not None:
+                    self.fatal_event.set()
                 stdout, stderr = "", f"{type(exc).__name__}: {exc}"
                 returncode, timed_out, duration_ms = 1, False, 0
             else:
@@ -185,11 +214,21 @@ class Worker:
             signature = None if action_status is ActionStatus.SUCCESS else self._error_signature(
                 stderr, tools_used, timed_out
             )
+            network_failure = network_failure or (action_status is not ActionStatus.SUCCESS and self._is_network_error(stderr))
+            if network_failure:
+                signature = SANDBOX_NETWORK_SIGNATURE
+                if self.fatal_event is not None:
+                    self.fatal_event.set()
             log = ActionLog(intent_id=intent.id, script_hash=script_hash, tools_used=tools_used,
                             status=action_status, error_signature=signature,
                             stdout_truncated=stdout, stderr_truncated=stderr,
                             duration_ms=duration_ms, attempt_number=attempt)
             self._record_action(result, log)
+            log_method = LOGGER.info if action_status is ActionStatus.SUCCESS else LOGGER.warning
+            log_method("Worker action %s for Intent %s finished: status=%s error_signature=%s",
+                       log.id, intent.id, action_status.value, signature or "none")
+            if network_failure:
+                return self._block_environment(result, "Sandbox network state failed during execution")
             if action_status is ActionStatus.SUCCESS:
                 intent.status = IntentStatus.DONE
                 intent.updated_at = datetime.now(timezone.utc)
@@ -209,6 +248,22 @@ class Worker:
             retry_context = json.dumps({"attempt": attempt, "error_signature": signature,
                                        "stdout_truncated": stdout, "stderr_truncated": stderr},
                                       ensure_ascii=False)
+        return result
+
+    @staticmethod
+    def _is_network_error(message: str) -> bool:
+        """Recognize the deterministic sandbox network error signature."""
+        return bool(re.search(r"\b[A-Za-z_]\w*\s*:\s*sandbox\.network_state\b", message, re.IGNORECASE))
+
+    def _block_environment(self, result: WorkerResult, reason: str) -> WorkerResult:
+        """Block this Intent and notify the run that its environment failed."""
+        if self.fatal_event is not None:
+            self.fatal_event.set()
+        result.intent.status = IntentStatus.BLOCKED
+        result.fatal_error = SANDBOX_NETWORK_SIGNATURE
+        result.reason = reason
+        self._save_intent(result.intent)
+        LOGGER.error("Fatal sandbox network failure for Intent %s: %s", result.intent.id, reason)
         return result
 
     def _generate_script(self, intent: Intent, retry_context: str) -> str:

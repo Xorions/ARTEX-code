@@ -224,10 +224,11 @@ class RunController:
         with self._lock:
             stopped = self._stop_event.is_set()
             self._state.update({
-                "status": "stopped" if stopped else ("completed" if exit_code == 0 else "failed"),
+                "status": "failed" if exit_code != 0 else ("stopped" if stopped else "completed"),
                 "finished_at": datetime.now(timezone.utc).isoformat(),
                 "exit_code": exit_code,
-                "error": error,
+                "error": error or (f"Orchestration failed with exit code {exit_code}; see execution logs"
+                                   if exit_code != 0 else None),
             })
         LOGGER.info("Run %s finished (status=%s, exit_code=%s)",
                     self._state["run_id"], self._state["status"], exit_code)

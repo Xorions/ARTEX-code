@@ -1,6 +1,7 @@
 """Startup, seed-node, and dry-run tests for the CLI entry point."""
 
 from datetime import date, timedelta
+import json
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +9,8 @@ import pytest
 import yaml
 
 from config.settings import Settings, SettingsError
+from src.agents.state import ActionLog, ActionStatus, Intent, IntentStatus
+from src.agents.worker import WorkerResult
 from src.main import create_chat_model, initialize_project, main, run_application, seed_asset_graph_from_scope
 from src.memory.asset_graph import AssetGraph
 from src.memory.storage import SQLiteStorage
@@ -228,6 +231,68 @@ def test_non_dry_run_uses_bounded_workflow_cycles(tmp_path: Path) -> None:
     assert result == 0
     assert workflow.cycles == 2
     assert events == ["sandbox", "llm:planner", "llm:worker", "workflow", "workflow"]
+
+
+def test_network_failure_stops_real_workflow_before_next_planner_cycle(tmp_path: Path) -> None:
+    scope = _scope()
+    scope["targets"]["allowed"] = [{"type": "domain", "value": "api.example.test"}]
+    scope_path = _write_valid_scope(tmp_path, scope)
+    planner_calls = []
+    worker_calls = []
+
+    def planner_model(prompt: str) -> dict[str, Any]:
+        planner_calls.append(prompt)
+        state = json.loads(prompt.split("Current state (JSON):\n", 1)[1])
+        return {"intents": [{"type": "recon", "objective": "Check host",
+                              "target_asset_id": state["asset_graph"]["nodes"][0]["id"]}]}
+
+    def worker_model(prompt: str) -> str:
+        worker_calls.append(prompt)
+        return "print('test')"
+
+    class BrokenSandbox:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def network_state(self, *args: Any) -> None:
+            raise RuntimeError("Docker inspection failed")
+
+        def run_script(self, *args: Any, **kwargs: Any) -> None:
+            pytest.fail("Sandbox execution must not start")
+
+    result = run_application(
+        _settings(scope_path, tmp_path / "memory.sqlite"), max_iterations=5,
+        llm_factory=lambda _, role: planner_model if role == "planner" else worker_model,
+        sandbox_factory=BrokenSandbox,
+    )
+    assert result != 0
+    assert len(planner_calls) == len(worker_calls) == 1
+
+
+@pytest.mark.parametrize(("statuses", "fatal", "expected"), [
+    ([ActionStatus.ERROR], False, 1),
+    ([ActionStatus.ERROR, ActionStatus.TIMEOUT], False, 1),
+    ([ActionStatus.ERROR, ActionStatus.SUCCESS], False, 0),
+    ([ActionStatus.SUCCESS, ActionStatus.ERROR], True, 1),
+])
+def test_run_outcome_uses_current_run_actions(tmp_path: Path, statuses, fatal: bool, expected: int) -> None:
+    scope_path = _write_valid_scope(tmp_path)
+    calls = []
+    intent = Intent(target_asset_id="test", status=IntentStatus.BLOCKED if fatal else IntentStatus.FAILED)
+    actions = [ActionLog(intent_id=intent.id, status=status) for status in statuses]
+    result = WorkerResult(intent=intent, actions=actions,
+                          fatal_error="RuntimeError:sandbox.network_state" if fatal else None)
+
+    class Workflow:
+        def invoke(self, state):
+            calls.append(1)
+            return {"intents": [], "worker_results": [result]}
+
+    code = run_application(_settings(scope_path, tmp_path / "memory.sqlite"),
+                           llm_factory=lambda *_: object(), sandbox_factory=lambda **_: object(),
+                           workflow_builder=lambda *_: Workflow())
+    assert code == expected
+    assert len(calls) == 1
 
 
 def test_settings_load_dotenv_and_enforce_safe_bounds(tmp_path: Path) -> None:

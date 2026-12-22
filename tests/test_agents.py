@@ -5,6 +5,7 @@ import logging
 import hashlib
 import sys
 import types
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from src.agents.state import (
 )
 from src.agents.worker import Worker, WorkerResult
 from src.harness.guardrails import DockerNetworkState, scope_constraints_snapshot
+from src.harness.sandbox_manager import SandboxNetworkStateError
 from src.memory.asset_graph import AssetGraph
 from src.memory.exploration_graph import ExplorationGraph
 from src.memory.storage import SQLiteStorage
@@ -131,7 +133,6 @@ def test_planner_worker_normal_flow_and_dynamic_sdk_catalog(
     assert storage.get_action_log(result.actions[0].id) is not None
 
 
-
 def test_planner_logs_llm_failure(scope: dict, memory, caplog: pytest.LogCaptureFixture) -> None:
     _, assets, exploration, _ = memory
     with caplog.at_level(logging.WARNING, logger="artex_lite.planner"):
@@ -206,6 +207,45 @@ def test_worker_trips_circuit_breaker_after_three_identical_errors(scope: dict, 
     assert result.intent.status is IntentStatus.BLOCKED
     assert "Circuit breaker tripped" in result.reason
     assert all(action.error_signature == "ValueError:worker_script" for action in result.actions)
+
+
+@pytest.mark.parametrize("failure", ["inspection", "recheck", "signature", "stderr", "invalid_state"])
+def test_worker_stops_immediately_on_sandbox_network_failure(scope: dict, memory, failure: str) -> None:
+    _, assets, exploration, asset_id = memory
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    fatal = threading.Event()
+    llm = FakeLLM("print('first')", "print('must not retry')")
+
+    class FailingSandbox(FakeSandbox):
+        def network_state(self, network_policy=None, targets=None):
+            if failure == "inspection":
+                raise RuntimeError("Docker inspection failed")
+            if failure == "invalid_state":
+                return DockerNetworkState("host", False)
+            return super().network_state(network_policy, targets)
+
+        def run_script(self, script, **kwargs):
+            self.calls.append({"script": script})
+            if failure == "recheck":
+                raise SandboxNetworkStateError("Docker changed during inspection")
+            if failure == "signature":
+                raise RuntimeError("sandbox.network_state")
+            return _sandbox_result(1, stderr="RuntimeError:sandbox.network_state")
+
+    sandbox = FailingSandbox()
+    result = Worker(llm, assets, exploration, sandbox, scope, fatal_event=fatal).run(intent)
+    assert fatal.is_set()
+    assert result.fatal_error == "RuntimeError:sandbox.network_state"
+    assert result.intent.status is IntentStatus.BLOCKED
+    assert len(result.actions) == 1 and result.actions[0].status is ActionStatus.ERROR
+    assert result.actions[0].error_signature == result.fatal_error
+    assert len(llm.prompts) == 1
+    assert len(sandbox.calls) == (0 if failure in {"inspection", "invalid_state"} else 1)
+
+    other = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    blocked = Worker(llm, assets, exploration, sandbox, scope, fatal_event=fatal).run(other)
+    assert blocked.intent.status is IntentStatus.BLOCKED and blocked.fatal_error
+    assert len(llm.prompts) == 1
 
 
 def test_worker_persists_finding_only_with_action_log_and_exact_evidence(scope: dict, memory) -> None:

@@ -16,6 +16,7 @@ import yaml
 from config.settings import Settings, SettingsError
 from src.agents.graph_workflow import build_workflow
 from src.agents.planner import Planner
+from src.agents.state import ActionStatus, IntentStatus
 from src.agents.worker import Worker
 from src.harness.guardrails import ScopeConfigurationError, _target_matches, load_scope
 from src.harness.sandbox_manager import SandboxManager
@@ -285,27 +286,50 @@ def run_application(
         worker_llm = llm_factory(settings, "worker")
         planner = Planner(planner_llm, asset_graph, exploration_graph, scope,
                           initial_objective=task, target_url=target_url)
+        fatal_event = threading.Event()
 
         def worker_factory(_: Any) -> Worker:
             """Create a configured Worker sharing run-level resources."""
             return Worker(worker_llm, asset_graph, exploration_graph, sandbox, scope,
                           timeout_seconds=settings.sandbox_timeout_seconds,
                           max_retries=settings.max_retries,
-                          max_output_chars=settings.max_output_chars)
+                          max_output_chars=settings.max_output_chars, fatal_event=fatal_event)
 
         workflow = workflow_builder(planner, worker_factory)
+        successful_actions = 0
+        unsuccessful_actions = 0
+        failed_intents = 0
         for cycle in range(1, iteration_limit + 1):
             if stop_event is not None and stop_event.is_set():
                 LOGGER.info("Stop requested before cycle %d", cycle)
                 break
             state = workflow.invoke({"worker_results": []})
             intents = state.get("intents", [])
+            results = state.get("worker_results", [])
+            for result in results:
+                for action in result.actions:
+                    if action.status == ActionStatus.SUCCESS:
+                        successful_actions += 1
+                    else:
+                        unsuccessful_actions += 1
+                if result.intent.status in {IntentStatus.FAILED, IntentStatus.BLOCKED}:
+                    failed_intents += 1
+            if fatal_event.is_set() or any(result.fatal_error for result in results):
+                fatal_event.set()
+                LOGGER.error("Run stopped by circuit breaker: RuntimeError:sandbox.network_state")
+                break
             LOGGER.info("Cycle %d/%d completed with %d Intent(s)", cycle, iteration_limit, len(intents))
             if not intents:
                 break
+        if fatal_event.is_set():
+            return 1
+        if successful_actions == 0 and (unsuccessful_actions or failed_intents):
+            LOGGER.error("Run failed: no successful actions (%d unsuccessful actions, %d failed intents)",
+                         unsuccessful_actions, failed_intents)
+            return 1
         if export_report_path is not None:
-            markdown_path, json_path = export_report(asset_graph, exploration_graph, storage, export_report_path)
-            LOGGER.info("Exported reports to %s and %s", markdown_path, json_path)
+            paths = export_report(asset_graph, exploration_graph, storage, export_report_path)
+            LOGGER.info("Exported reports to %s and %s", *paths)
         return 0
     except Exception:
         LOGGER.exception("Orchestration failed")

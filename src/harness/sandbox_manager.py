@@ -17,6 +17,10 @@ from src.harness.guardrails import (
 from src.harness.output_parser import parse_outputs
 
 
+class SandboxNetworkStateError(RuntimeError):
+    """The sandbox network could not be verified before execution."""
+
+
 def resolve_tools_sdk_host_path(path_override: str | Path | None = None) -> Path:
     """Resolve the host-visible SDK directory for Docker's read-only bind mount.
 
@@ -93,7 +97,8 @@ class SandboxManager:
                 "plain Docker bridge networking is not permitted")
         if policy["mode"] == "none":
             completed = subprocess.run([self.docker_binary, "network", "inspect", "none"],
-                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False)
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                   timeout=10, check=False)
             if completed.returncode != 0:
                 raise RuntimeError("Unable to inspect Docker's none network")
             try:
@@ -108,7 +113,8 @@ class SandboxManager:
 
         network_name = policy["lab_network_name"]
         completed = subprocess.run([self.docker_binary, "network", "inspect", network_name],
-                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False)
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                   timeout=10, check=False)
         if completed.returncode != 0:
             raise RuntimeError("Unable to inspect configured Docker lab network")
         try:
@@ -120,7 +126,8 @@ class SandboxManager:
         connected_services: list[str] = []
         for container_id in (network.get("Containers") or {}):
             inspect = subprocess.run([self.docker_binary, "inspect", container_id],
-                                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False)
+                                     capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                     timeout=10, check=False)
             if inspect.returncode != 0:
                 raise RuntimeError("Unable to verify a service attached to the lab network")
             try:
@@ -192,10 +199,15 @@ class SandboxManager:
             if (not isinstance(targets.get("allowed"), list) or not targets["allowed"]
                     or not isinstance(targets.get("denied"), list)):
                 raise ValueError("constraints.targets must contain allowed and denied lists")
-            actual_network = self.network_state(network_policy, targets)
-            permitted, reason = validate_network({"sandbox_network": network_policy}, actual_network)
-            if not permitted:
-                raise ValueError(f"Docker network rejected by scope: {reason}")
+            try:
+                actual_network = self.network_state(network_policy, targets)
+                permitted, reason = validate_network({"sandbox_network": network_policy}, actual_network)
+                if not permitted:
+                    raise SandboxNetworkStateError(f"Docker network rejected by scope: {reason}")
+            except SandboxNetworkStateError:
+                raise
+            except Exception as exc:
+                raise SandboxNetworkStateError(f"Unable to verify Docker network: {exc}") from exc
         else:
             network_policy = {"mode": "none", "deny_host_network": True,
                               "egress_allowlist": [], "lab_network_name": None,
