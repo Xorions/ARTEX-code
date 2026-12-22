@@ -10,6 +10,10 @@ Rules:
 - Work only on the supplied target asset and the stated objective.
 - Use the provided SDK functions; do not use raw sockets, `requests`, urllib,
   subprocess, shell commands, or other direct network/process APIs.
+- Do not import `utils` or reference `utils.*`; no `utils` module exists in the
+  sandbox. Define any small helper functions inline in your script.
+- Import only `json` from the Python standard library and the documented
+  `tools_sdk` modules. Do not rely on any other standard library module.
 - Keep the script short, non-destructive, and bounded. No exploit execution,
   DoS, exfiltration, or live credential guessing.
 - The scope snapshot is mounted at runtime by the harness. Never attempt to

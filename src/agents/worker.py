@@ -153,11 +153,18 @@ class Worker:
                                 stderr_truncated=str(exc)[-self.max_output_chars:],
                                 attempt_number=attempt)
                 self._record_action(result, log)
-                LOGGER.warning("Worker rejected script for Intent %s by scope policy", intent.id)
-                intent.status = IntentStatus.BLOCKED
-                result.reason = str(exc)
-                self._save_intent(intent)
-                return result
+                LOGGER.warning("Worker rejected generated script for Intent %s: %s", intent.id, exc)
+                if attempt >= last_attempt:
+                    intent.status = IntentStatus.BLOCKED
+                    result.reason = str(exc)
+                    self._save_intent(intent)
+                    return result
+                retry_context = json.dumps({
+                    "attempt": attempt,
+                    "error_signature": "WorkerPolicyViolation:worker_script",
+                    "stderr_truncated": str(exc)[-self.max_output_chars:],
+                }, ensure_ascii=False)
+                continue
             tools_used = self._tools_in_script(script)
             try:
                 actual_network = self.sandbox_manager.network_state(
@@ -340,10 +347,20 @@ class Worker:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
+                    if alias.name == "utils":
+                        raise ValueError(
+                            "Generated script may not import or reference `utils`: no utils module exists "
+                            "in the sandbox; define helper functions inline without `utils`."
+                        )
                     if alias.name != "json" and not alias.name.startswith("tools_sdk"):
                         raise ValueError(f"Generated script may not import {alias.name}")
             elif isinstance(node, ast.ImportFrom):
                 module = node.module or ""
+                if module == "utils":
+                    raise ValueError(
+                        "Generated script may not import or reference `utils`: no utils module exists "
+                        "in the sandbox; define helper functions inline without `utils`."
+                    )
                 if module != "json" and not module.startswith("tools_sdk"):
                     raise ValueError(f"Generated script may not import from {module or 'relative modules'}")
             elif isinstance(node, ast.Name) and node.id in {
@@ -351,6 +368,11 @@ class Worker:
                 "getattr", "globals", "locals", "vars",
             }:
                 raise ValueError(f"Generated script uses blocked Python capability {node.id}")
+            elif isinstance(node, ast.Name) and node.id == "utils":
+                raise ValueError(
+                    "Generated script may not reference `utils`: no utils module exists in the sandbox; "
+                    "define helper functions inline without `utils`."
+                )
             elif isinstance(node, ast.Attribute) and node.attr.startswith("__"):
                 raise ValueError("Generated script may not use Python dunder attributes")
             elif isinstance(node, ast.Call) and self._call_name(node.func) == "http_request":

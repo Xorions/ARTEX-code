@@ -136,6 +136,9 @@ def test_planner_worker_normal_flow_and_dynamic_sdk_catalog(
     assert "Never call `recon.dns_lookup(...)`" in worker_prompt
     assert "unless `recon` was imported first" in worker_prompt
     assert "Do not use Python" in worker_prompt and "dunder attributes" in worker_prompt
+    assert "Do not import `utils` or reference `utils.*`" in worker_prompt
+    assert "Define any small helper functions inline" in worker_prompt
+    assert "Import only `json` from the Python standard library" in worker_prompt
     assert storage.get_action_log(result.actions[0].id) is not None
 
 
@@ -210,6 +213,49 @@ def test_worker_self_heals_after_error_and_completes(scope: dict, memory) -> Non
     assert len(sandbox.calls) == 2
     assert "invalid scan option" in llm.prompts[1]
     assert storage.get_action_log(result.actions[0].id) is not None
+
+
+def test_worker_retries_after_utils_policy_error(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    intent = Intent(type=IntentType.RECON, objective="Resolve the authorized host",
+                    target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    llm = FakeLLM(
+        'print(utils.normalize_hostname("authorized.example"))',
+        'from tools_sdk.recon import dns_lookup\nprint(dns_lookup("authorized.example"))',
+        "[]",
+    )
+    sandbox = FakeSandbox(_sandbox_result(0, stdout='{"records":[]}'))
+
+    result = Worker(llm, assets, exploration, sandbox, scope).run(intent)
+
+    assert result.intent.status is IntentStatus.DONE
+    assert [action.status for action in result.actions] == [ActionStatus.SCOPE_REJECTED, ActionStatus.SUCCESS]
+    assert len(sandbox.calls) == 1
+    assert "no utils module exists" in llm.prompts[1]
+    assert "define helper functions inline without `utils`" in llm.prompts[1]
+
+
+@pytest.mark.parametrize("script", [
+    "import utils",
+    "from utils import normalize_hostname",
+    'print(utils.normalize_hostname("authorized.example"))',
+])
+def test_worker_rejects_utils_imports_and_references(scope: dict, memory, script: str) -> None:
+    _, assets, exploration, asset_id = memory
+    worker = Worker(FakeLLM(), assets, exploration, FakeSandbox(), scope)
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+
+    with pytest.raises(ValueError, match="define helper functions inline without `utils`"):
+        worker._validate_script(script, intent)
+
+
+def test_worker_still_rejects_dunder_attributes(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    worker = Worker(FakeLLM(), assets, exploration, FakeSandbox(), scope)
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+
+    with pytest.raises(ValueError, match="Python dunder attributes"):
+        worker._validate_script("print(object().__class__)", intent)
 
 
 def test_worker_allows_at_most_three_retries_when_errors_change(scope: dict, memory) -> None:
