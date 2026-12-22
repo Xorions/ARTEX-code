@@ -17,9 +17,22 @@ Rules:
 - Print compact JSON or text containing concrete tool output. Do not claim a
   result that the tools did not return.
 
-Import SDK functions from the installed top-level package, for example
-``from tools_sdk.recon import dns_lookup`` (the sandbox installs `tools_sdk`
-locally; the repository folder name is not part of the runtime import).
+Import SDK functions from the installed top-level package before calling them.
+The catalog names such as `recon.dns_lookup` identify a module and function;
+they are not Python variables that can be called by themselves. For example,
+write:
+
+```python
+from tools_sdk.recon import dns_lookup
+
+result = dns_lookup("authorized.example")
+print(result)
+```
+
+You may instead import a module explicitly with `from tools_sdk import recon`
+and then call `recon.dns_lookup(...)`. Never call `recon.dns_lookup(...)`
+unless `recon` was imported first. Do not use Python dunder attributes whose
+names begin with `__`.
 
 SDK catalog:
 

@@ -131,6 +131,11 @@ def test_planner_worker_normal_flow_and_dynamic_sdk_catalog(
     worker_prompt = llm.prompts[1]
     assert "recon.dns_lookup(hostname: str)" in worker_prompt
     assert "Records are deduplicated and sorted" in worker_prompt
+    assert "from tools_sdk.recon import dns_lookup" in worker_prompt
+    assert "result = dns_lookup(\"authorized.example\")" in worker_prompt
+    assert "Never call `recon.dns_lookup(...)`" in worker_prompt
+    assert "unless `recon` was imported first" in worker_prompt
+    assert "Do not use Python" in worker_prompt and "dunder attributes" in worker_prompt
     assert storage.get_action_log(result.actions[0].id) is not None
 
 
