@@ -29,6 +29,7 @@ from src.harness.sandbox_manager import SandboxNetworkStateError
 from src.memory.asset_graph import AssetGraph
 from src.memory.exploration_graph import ExplorationGraph
 from src.memory.storage import SQLiteStorage
+from src.telemetry import RunMetrics
 
 
 @pytest.fixture
@@ -135,10 +136,35 @@ def test_planner_worker_normal_flow_and_dynamic_sdk_catalog(
 
 def test_planner_logs_llm_failure(scope: dict, memory, caplog: pytest.LogCaptureFixture) -> None:
     _, assets, exploration, _ = memory
+    metrics = RunMetrics("failed-planner")
     with caplog.at_level(logging.WARNING, logger="artex_lite.planner"):
-        intents = Planner(FakeLLM(RuntimeError("provider unavailable")), assets, exploration, scope).plan()
+        intents = Planner(FakeLLM(RuntimeError("provider unavailable")), assets, exploration, scope,
+                          metrics=metrics).plan()
     assert intents == []
     assert "Planner LLM call failed: RuntimeError: provider unavailable" in caplog.text
+    assert metrics.snapshot()["incomplete_usage_calls"] == 1
+
+
+def test_planner_and_worker_record_all_model_usage(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    metrics = RunMetrics("agent-test")
+    usage = {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}
+    llm = FakeLLM(
+        SimpleNamespace(content={"intents": [{"type": "recon", "objective": "Review host",
+                                            "target_asset_id": asset_id}]}, usage_metadata=usage),
+        SimpleNamespace(content="print('evidence')", usage_metadata=usage),
+        SimpleNamespace(content={"findings": []}, usage_metadata=usage),
+    )
+    metrics.start_cycle(1)
+    intents = Planner(llm, assets, exploration, scope, metrics=metrics).plan()
+    result = Worker(llm, assets, exploration, FakeSandbox(_sandbox_result(0, stdout="evidence")),
+                    scope, metrics=metrics).run(intents[0])
+    metrics.end_cycle()
+    metrics.finish("completed")
+    assert result.intent.status is IntentStatus.DONE
+    snapshot = metrics.snapshot()
+    assert snapshot["total_tokens"] == 21
+    assert [call["role"] for call in snapshot["calls"]] == ["planner", "worker", "worker"]
 
 
 def test_planner_forces_verify_for_critical_unconfirmed_finding(

@@ -28,6 +28,7 @@ from src.memory.asset_graph import AssetGraph
 from src.memory.exploration_graph import ExplorationGraph
 from src.memory.storage import SQLiteStorage
 from src.reporting.report_generator import export_report
+from src.telemetry import RunMetrics
 
 LOGGER = logging.getLogger("artex_lite.web")
 DEFAULT_RUN_OBJECTIVE = "Perform a bounded, non-destructive assessment of the authorized targets."
@@ -137,11 +138,12 @@ class LogBroker(logging.Handler):
 class RunController:
     """Run at most one orchestration thread and expose a cooperative stop."""
 
-    def __init__(self, run_func: Callable[..., int], on_finish: Callable[[], None] | None = None) -> None:
+    def __init__(self, run_func: Callable[..., int], on_finish: Callable[[RunMetrics], None] | None = None) -> None:
         self.run_func = run_func
         self.on_finish = on_finish
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
+        self._metrics: RunMetrics | None = None
         self._stop_event = threading.Event()
         self._state: dict[str, Any] = {
             "status": "idle", "run_id": None, "started_at": None,
@@ -151,7 +153,7 @@ class RunController:
     def snapshot(self) -> dict[str, Any]:
         """Return a thread-safe copy of current run state."""
         with self._lock:
-            return dict(self._state)
+            return {**self._state, "metrics": self._metrics.snapshot() if self._metrics else None}
 
     def active(self) -> bool:
         """Return whether a run is starting, active, or stopping."""
@@ -176,6 +178,7 @@ class RunController:
                 effective_settings.model_config("worker")
             self._stop_event = threading.Event()
             run_id = str(uuid4())
+            self._metrics = RunMetrics(run_id)
             self._state = {
                 "status": "starting", "run_id": run_id,
                 "started_at": datetime.now(timezone.utc).isoformat(),
@@ -221,17 +224,21 @@ class RunController:
                     stop_event=self._stop_event,
                     target_filter=request.target,
                     network_profile=request.network_profile,
+                    metrics=self._metrics,
                     **optional,
                 )
         except Exception as exc:  # Defensive boundary for background thread failures.
             LOGGER.exception("Run %s failed unexpectedly", self._state["run_id"])
             exit_code, error = 1, f"{type(exc).__name__}: {exc}"
+        assert self._metrics is not None
+        self._metrics.finish("failed" if exit_code else ("stopped" if self._stop_event.is_set() else "completed"))
         if self.on_finish is not None and (exit_code != 0 or not self._stop_event.is_set()):
             try:
-                self.on_finish()
+                self.on_finish(self._metrics)
             except Exception as exc:
                 LOGGER.exception("Unable to export live report for run %s", self._state["run_id"])
                 exit_code = exit_code or 1
+                self._metrics.finish("failed")
                 report_error = f"Live report export failed: {type(exc).__name__}: {exc}"
                 error = f"{error}. {report_error}" if error else report_error
         with self._lock:
@@ -273,7 +280,7 @@ def create_app(settings: Settings | None = None, project_root: str | Path | None
         scope_preparer = scope_preparer or prepare_run_scope
     root = Path(project_root or Path.cwd()).expanduser().resolve()
     app_settings = settings or Settings.from_env()
-    def publish_live_report() -> None:
+    def publish_live_report(metrics: RunMetrics) -> None:
         """Export the latest persisted memory after a Web GUI run finishes."""
         if app_settings.database_path == ":memory:":
             raise ValueError("Live report requires a file-backed SQLite database")
@@ -281,10 +288,16 @@ def create_app(settings: Settings | None = None, project_root: str | Path | None
         output = root / "workspace"
         output.mkdir(parents=True, exist_ok=True)
         with SQLiteStorage(path) as storage, tempfile.TemporaryDirectory(dir=output) as staging:
-            markdown, json_path = export_report(AssetGraph(storage), ExplorationGraph(storage), storage,
-                                                Path(staging) / "live-report")
-            os.replace(markdown, output / "live-report.md")
-            os.replace(json_path, output / "live-report.json")
+            storage.save_run_metrics(metrics.snapshot())
+            try:
+                markdown, json_path = export_report(AssetGraph(storage), ExplorationGraph(storage), storage,
+                                                    Path(staging) / "live-report")
+                os.replace(markdown, output / "live-report.md")
+                os.replace(json_path, output / "live-report.json")
+            except Exception:
+                metrics.finish("failed")
+                storage.save_run_metrics(metrics.snapshot())
+                raise
         LOGGER.info("Updated live reports in %s", output)
 
     controller = RunController(run_func, on_finish=publish_live_report)

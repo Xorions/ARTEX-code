@@ -30,6 +30,7 @@ from src.harness.output_parser import error_signature, parse_outputs
 from src.harness.sandbox_manager import SandboxNetworkStateError
 from src.memory.asset_graph import AssetGraph
 from src.memory.exploration_graph import ExplorationGraph
+from src.telemetry import RunMetrics, invoke_with_usage
 
 LOGGER = logging.getLogger("artex_lite.worker")
 SANDBOX_NETWORK_SIGNATURE = "RuntimeError:sandbox.network_state"
@@ -64,6 +65,7 @@ class Worker:
         rate_limiter: Any = None,
         prompt_path: str | Path | None = None,
         fatal_event: threading.Event | None = None,
+        metrics: RunMetrics | None = None,
     ) -> None:
         """Bind injected model, memory, sandbox, current scope, and settings."""
         self.llm = llm
@@ -81,6 +83,7 @@ class Worker:
         self.max_output_chars = max_output_chars
         self.rate_limiter = rate_limiter
         self.fatal_event = fatal_event
+        self.metrics = metrics
         self.prompt_path = Path(prompt_path) if prompt_path else Path(__file__).parents[1] / "prompts" / "worker_prompt.md"
 
     def run(self, intent: Intent) -> WorkerResult:
@@ -277,7 +280,7 @@ class Worker:
                                   "constraints": intent.constraints}, ensure_ascii=False)
         prompt = prompt_template.format(tool_catalog=self._sdk_catalog(),
                                        intent_json=intent_json, retry_context=retry_context)
-        response = self.llm.invoke(prompt) if hasattr(self.llm, "invoke") else self.llm(prompt)
+        response = invoke_with_usage(self.llm, prompt, "worker", self.metrics)
         content = getattr(response, "content", response)
         if isinstance(content, dict):
             content = content.get("script", content.get("code", ""))
@@ -419,7 +422,7 @@ class Worker:
             f"Tools used: {json.dumps(action_log.tools_used)}\nSandbox output: {json.dumps(stdout, ensure_ascii=False)}"
         )
         try:
-            response = self.llm.invoke(prompt) if hasattr(self.llm, "invoke") else self.llm(prompt)
+            response = invoke_with_usage(self.llm, prompt, "worker", self.metrics)
             content = getattr(response, "content", response)
             if isinstance(content, dict):
                 payload = content

@@ -46,6 +46,7 @@ class SQLiteStorage:
             CREATE TABLE IF NOT EXISTS assets (id TEXT PRIMARY KEY, node_type TEXT NOT NULL, value TEXT NOT NULL, metadata TEXT NOT NULL);
             CREATE UNIQUE INDEX IF NOT EXISTS assets_identity_idx ON assets(node_type, value);
             CREATE TABLE IF NOT EXISTS asset_edges (source TEXT NOT NULL, target TEXT NOT NULL, relation TEXT NOT NULL, metadata TEXT NOT NULL, PRIMARY KEY(source, target, relation));
+            CREATE TABLE IF NOT EXISTS run_metrics (run_id TEXT PRIMARY KEY, data TEXT NOT NULL);
         """)
         self.connection.commit()
 
@@ -136,6 +137,19 @@ class SQLiteStorage:
         with self._lock:
             return [{"source": row[0], "target": row[1], "relation": row[2], "metadata": json.loads(row[3])}
                     for row in self.connection.execute("SELECT source,target,relation,metadata FROM asset_edges")]
+
+    def save_run_metrics(self, metrics: dict[str, Any]) -> None:
+        """Persist the finalized usage and timing summary for one run."""
+        with self._lock:
+            self.connection.execute("INSERT OR REPLACE INTO run_metrics VALUES (?, ?)",
+                                    (metrics["run_id"], json.dumps(metrics, ensure_ascii=False)))
+            self.connection.commit()
+
+    def latest_run_metrics(self) -> dict[str, Any] | None:
+        """Return the most recently saved run summary, if available."""
+        with self._lock:
+            row = self.connection.execute("SELECT data FROM run_metrics ORDER BY rowid DESC LIMIT 1").fetchone()
+            return self._decode(row[0]) if row else None
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""

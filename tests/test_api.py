@@ -7,6 +7,7 @@ import time
 from datetime import date, timedelta
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -20,6 +21,7 @@ from src.memory.asset_graph import AssetGraph
 from src.memory.exploration_graph import ExplorationGraph
 from src.memory.storage import SQLiteStorage
 from src.web.api import RunController, StartRunRequest, create_app
+from src.telemetry import invoke_with_usage
 
 
 def _scope() -> dict[str, Any]:
@@ -281,6 +283,35 @@ def test_report_export_failure_is_visible_in_run_status(monkeypatch: pytest.Monk
         state = client.get("/api/status").json()["run"]
     assert state["status"] == "failed" and state["exit_code"] != 0
     assert "disk unavailable" in state["error"]
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_live_report_includes_persisted_run_metrics(tmp_path: Path, code: int) -> None:
+    _, settings = _project(tmp_path)
+
+    def run(_settings, *, metrics, **kwargs):
+        metrics.start_cycle(1)
+        invoke_with_usage(lambda _: SimpleNamespace(usage_metadata={"input_tokens": 12, "output_tokens": 4}),
+                          "prompt", "planner", metrics)
+        metrics.end_cycle()
+        return code
+
+    app = create_app(settings, tmp_path, run_func=run)
+    with TestClient(app) as client:
+        assert client.post("/api/runs/start", json={"dry_run": True}).status_code == 202
+        thread = app.state.run_controller._thread
+        assert thread is not None
+        thread.join(timeout=5)
+        state = client.get("/api/status").json()["run"]
+        report = client.get("/api/reports/live-report.json").json()["run"]
+        markdown = client.get("/api/reports/live-report.md").text
+    assert report == state["metrics"]
+    assert report["status"] == ("completed" if code == 0 else "failed")
+    assert report["input_tokens"] == 12 and report["output_tokens"] == 4 and report["total_tokens"] == 16
+    assert report["cycles"][0]["total_tokens"] == 16
+    assert "Input tokens: 12" in markdown and "Total tokens: 16" in markdown
+    with SQLiteStorage(settings.database_path) as storage:
+        assert storage.latest_run_metrics() == report
 
 
 def test_websocket_rejects_cross_origin_browser_connections(tmp_path: Path) -> None:

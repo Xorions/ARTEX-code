@@ -24,6 +24,7 @@ from src.memory.asset_graph import AssetGraph
 from src.memory.exploration_graph import ExplorationGraph
 from src.memory.storage import SQLiteStorage
 from src.reporting.report_generator import export_report
+from src.telemetry import RunMetrics
 
 LOGGER = logging.getLogger("artex_lite")
 
@@ -204,12 +205,12 @@ def create_chat_model(settings: Settings, role: str) -> Any:
     raise SettingsError(f"Unsupported provider: {provider}")
 
 
-def run_application(
+def _run_application(
     settings: Settings,
     *,
+    metrics: RunMetrics,
     dry_run: bool = False,
     max_iterations: int | None = None,
-    export_report_path: str | Path | None = None,
     stop_event: threading.Event | None = None,
     target_filter: str | None = None,
     network_profile: str | None = None,
@@ -268,14 +269,13 @@ def run_application(
         if not database_path.is_absolute():
             database_path = Path.cwd() / database_path
         storage = storage_factory(database_path)
+        metrics.storage_ready = True
         asset_graph = AssetGraph(storage)
         exploration_graph = ExplorationGraph(storage)
         seed_ids = seed_asset_graph_from_scope(scope, asset_graph)
         LOGGER.info("Validated scope and initialized %d seed target(s)", len(seed_ids))
 
         if dry_run:
-            if export_report_path is not None:
-                export_report(asset_graph, exploration_graph, storage, export_report_path)
             LOGGER.info("Dry run complete; LLM and sandbox were not initialized")
             return 0
 
@@ -285,7 +285,7 @@ def run_application(
         planner_llm = llm_factory(settings, "planner")
         worker_llm = llm_factory(settings, "worker")
         planner = Planner(planner_llm, asset_graph, exploration_graph, scope,
-                          initial_objective=task, target_url=target_url)
+                          initial_objective=task, target_url=target_url, metrics=metrics)
         fatal_event = threading.Event()
 
         def worker_factory(_: Any) -> Worker:
@@ -293,7 +293,7 @@ def run_application(
             return Worker(worker_llm, asset_graph, exploration_graph, sandbox, scope,
                           timeout_seconds=settings.sandbox_timeout_seconds,
                           max_retries=settings.max_retries,
-                          max_output_chars=settings.max_output_chars, fatal_event=fatal_event)
+                          max_output_chars=settings.max_output_chars, fatal_event=fatal_event, metrics=metrics)
 
         workflow = workflow_builder(planner, worker_factory)
         successful_actions = 0
@@ -303,7 +303,11 @@ def run_application(
             if stop_event is not None and stop_event.is_set():
                 LOGGER.info("Stop requested before cycle %d", cycle)
                 break
-            state = workflow.invoke({"worker_results": []})
+            metrics.start_cycle(cycle)
+            try:
+                state = workflow.invoke({"worker_results": []})
+            finally:
+                metrics.end_cycle()
             intents = state.get("intents", [])
             results = state.get("worker_results", [])
             for result in results:
@@ -327,9 +331,6 @@ def run_application(
             LOGGER.error("Run failed: no successful actions (%d unsuccessful actions, %d failed intents)",
                          unsuccessful_actions, failed_intents)
             return 1
-        if export_report_path is not None:
-            paths = export_report(asset_graph, exploration_graph, storage, export_report_path)
-            LOGGER.info("Exported reports to %s and %s", *paths)
         return 0
     except Exception:
         LOGGER.exception("Orchestration failed")
@@ -337,6 +338,51 @@ def run_application(
     finally:
         if storage is not None:
             storage.close()
+
+
+def run_application(
+    settings: Settings, *, dry_run: bool = False, max_iterations: int | None = None,
+    export_report_path: str | Path | None = None, stop_event: threading.Event | None = None,
+    target_filter: str | None = None, network_profile: str | None = None,
+    llm_factory: Callable[[Settings, str], Any] = create_chat_model,
+    workflow_builder: Callable[..., Any] = build_workflow,
+    storage_factory: Callable[..., SQLiteStorage] = SQLiteStorage,
+    sandbox_factory: Callable[..., SandboxManager] = SandboxManager,
+    task: str | None = None, target_url: str | None = None, metrics: RunMetrics | None = None,
+) -> int:
+    """Run orchestration and persist final timing and token totals when storage was opened."""
+    metrics = metrics or RunMetrics()
+    try:
+        code = _run_application(settings, metrics=metrics, dry_run=dry_run, max_iterations=max_iterations,
+                                stop_event=stop_event, target_filter=target_filter, network_profile=network_profile,
+                                llm_factory=llm_factory, workflow_builder=workflow_builder,
+                                storage_factory=storage_factory, sandbox_factory=sandbox_factory,
+                                task=task, target_url=target_url)
+    except Exception:
+        LOGGER.exception("Run failed before orchestration completed")
+        code = 1
+    status = "failed" if code else ("stopped" if stop_event is not None and stop_event.is_set() else "completed")
+    metrics.finish(status)
+    if metrics.storage_ready:
+        try:
+            path = Path(settings.database_path)
+            if not path.is_absolute():
+                path = Path.cwd() / path
+            with SQLiteStorage(path) as storage:
+                storage.save_run_metrics(metrics.snapshot())
+                if export_report_path is not None:
+                    paths = export_report(AssetGraph(storage), ExplorationGraph(storage), storage, export_report_path)
+                    LOGGER.info("Exported reports to %s and %s", *paths)
+        except Exception:
+            LOGGER.exception("Unable to persist run metrics or export report")
+            metrics.finish("failed")
+            try:
+                with SQLiteStorage(path) as storage:
+                    storage.save_run_metrics(metrics.snapshot())
+            except Exception:
+                LOGGER.exception("Unable to persist failed run metrics")
+            return 1
+    return code
 
 
 def build_argument_parser() -> argparse.ArgumentParser:

@@ -10,6 +10,7 @@ from src.agents.state import FindingSeverity, Intent, IntentType
 from src.harness.guardrails import scope_constraints_snapshot
 from src.memory.asset_graph import AssetGraph
 from src.memory.exploration_graph import ExplorationGraph
+from src.telemetry import RunMetrics, invoke_with_usage
 
 LOGGER = logging.getLogger("artex_lite.planner")
 
@@ -19,7 +20,8 @@ class Planner:
 
     def __init__(self, llm: Any, asset_graph: AssetGraph, exploration_graph: ExplorationGraph,
                  scope: dict[str, Any], prompt_path: str | Path | None = None,
-                 initial_objective: str | None = None, target_url: str | None = None) -> None:
+                 initial_objective: str | None = None, target_url: str | None = None,
+                 metrics: RunMetrics | None = None) -> None:
         """Bind the LLM, memory graphs, active scope, and optional prompt file."""
         self.llm = llm
         self.asset_graph = asset_graph
@@ -27,6 +29,7 @@ class Planner:
         self.scope = scope
         self.initial_objective = initial_objective
         self.target_url = target_url
+        self.metrics = metrics
         self.prompt_path = Path(prompt_path) if prompt_path else Path(__file__).parents[1] / "prompts" / "planner_prompt.md"
 
     def plan(self) -> list[Intent]:
@@ -96,7 +99,7 @@ class Planner:
 
     def _invoke(self, prompt: str) -> Any:
         """Call an injected Runnable or callable model."""
-        return self.llm.invoke(prompt) if hasattr(self.llm, "invoke") else self.llm(prompt)
+        return invoke_with_usage(self.llm, prompt, "planner", self.metrics)
 
     @staticmethod
     def _parse_proposals(response: Any) -> list[dict[str, Any]]:

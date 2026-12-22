@@ -50,6 +50,7 @@ def build_report(asset_graph: AssetGraph, exploration_graph: ExplorationGraph,
         status_counts[status] = status_counts.get(status, 0) + 1
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "run": storage.latest_run_metrics(),
         "assets": asset_graph.snapshot(),
         "exploration": {
             "summary": exploration_graph.summary(),
@@ -94,6 +95,24 @@ def render_markdown(report: dict[str, Any]) -> str:
         "| ID | Type | Value |",
         "| --- | --- | --- |",
     ]
+    run = report.get("run")
+    if run:
+        run_lines = [
+            "## Run metrics", "",
+            f"- Run ID: `{_inline(run.get('run_id'))}`",
+            f"- Status: `{_inline(run.get('status'))}`",
+            f"- Duration: {run.get('duration_seconds', 0):.3f} seconds",
+            f"- Input tokens: {run.get('input_tokens', 0)}",
+            f"- Output tokens: {run.get('output_tokens', 0)}",
+            f"- Total tokens: {run.get('total_tokens', 0)}",
+            f"- LLM calls without complete usage: {run.get('incomplete_usage_calls', 0)}", "",
+            "| Cycle | Seconds | Input | Output | Total | Incomplete calls |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+        for cycle in run.get("cycles", []):
+            run_lines.append(f"| {cycle['cycle']} | {cycle['duration_seconds']:.3f} | {cycle['input_tokens']} | "
+                             f"{cycle['output_tokens']} | {cycle['total_tokens']} | {cycle['incomplete_usage_calls']} |")
+        lines[4:4] = [*run_lines, ""]
     for node in report["assets"]["nodes"]:
         lines.append("| {id} | {type} | {value} |".format(
             id=_cell(node.get("id")), type=_cell(node.get("node_type")), value=_cell(node.get("value"))))
