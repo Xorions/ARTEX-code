@@ -25,6 +25,7 @@ from src.agents.state import (
     Intent,
     IntentStatus,
 )
+from src.agents.surface_context import build_known_surface_context
 from src.harness.guardrails import (
     DockerNetworkState,
     evaluate_intent,
@@ -299,6 +300,8 @@ class Worker:
     def _generate_script(self, intent: Intent, retry_context: str) -> str:
         """Request Python source using a fresh runtime-generated SDK catalog."""
         prompt_template = self.prompt_path.read_text(encoding="utf-8")
+        known_surface = build_known_surface_context(
+            self.exploration_graph.storage, self.asset_graph, self.scope)
         node = self.asset_graph.get_node(intent.target_asset_id) or {}
         intent_json = json.dumps({"id": intent.id, "type": intent.type.value,
                                   "objective": intent.objective,
@@ -308,7 +311,8 @@ class Worker:
                                   "denied_actions": self.scope.get("actions", {}).get("denied", []),
                                   "constraints": intent.constraints}, ensure_ascii=False)
         prompt = prompt_template.format(tool_catalog=self._sdk_catalog(),
-                                       intent_json=intent_json, retry_context=retry_context)
+                                       intent_json=intent_json, retry_context=retry_context,
+                                       known_surface=known_surface)
         response = invoke_with_usage(self.llm, prompt, "worker", self.metrics)
         content = getattr(response, "content", response)
         if isinstance(content, dict):

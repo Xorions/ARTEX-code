@@ -53,6 +53,8 @@ Intent:
 
 {intent_json}
 
+{known_surface}
+
 On a retry, fix the script using the provided truncated sandbox error/output.
 Do not repeat the identical script or repeat an unchanged failing request.
 

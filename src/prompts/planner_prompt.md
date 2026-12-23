@@ -28,3 +28,5 @@ execution, denial of service, exfiltration, or live credential guessing. The
 application will reject unknown assets and attach the authoritative scope
 snapshot itself. A CRITICAL finding with confidence `unconfirmed` must be
 verified; the application independently enforces that requirement.
+
+{known_surface}

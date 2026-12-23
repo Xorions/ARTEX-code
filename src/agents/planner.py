@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from src.agents.state import FindingSeverity, Intent, IntentType
+from src.agents.surface_context import build_known_surface_context
 from src.harness.guardrails import scope_constraints_snapshot
 from src.memory.asset_graph import AssetGraph
 from src.memory.exploration_graph import ExplorationGraph
@@ -50,6 +51,7 @@ class Planner:
             if action.get("status") == "scope_rejected"
             and "actions.allowed" in str(action.get("stderr_truncated", ""))
         ][-5:]
+        known_surface = build_known_surface_context(self.asset_graph.storage, self.asset_graph, self.scope)
         request = {
             "asset_graph": snapshot,
             "exploration_graph": self.exploration_graph.summary(),
@@ -68,6 +70,7 @@ class Planner:
         prompt_template = self.prompt_path.read_text(encoding="utf-8")
         prompt_template = prompt_template.replace("{allowed_actions}", json.dumps(allowed_actions))
         prompt_template = prompt_template.replace("{denied_actions}", json.dumps(denied_actions))
+        prompt_template = prompt_template.replace("{known_surface}", known_surface)
         prompt = f"{prompt_template}{context_rule}\n\nCurrent state (JSON):\n{json.dumps(request, default=str, ensure_ascii=False)}"
         proposals: list[dict[str, Any]] = []
         try:
