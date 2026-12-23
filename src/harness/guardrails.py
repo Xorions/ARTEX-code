@@ -138,6 +138,7 @@ class DockerNetworkState:
     connected_services: tuple[str, ...] = ()
     lab_subnets: tuple[str, ...] = ()
     lab_service_ips: tuple[tuple[str, str], ...] = ()
+    connected_container_details: tuple[str, ...] = ()
 
     @classmethod
     def from_mapping(cls, config: dict[str, Any]) -> "DockerNetworkState":
@@ -154,7 +155,8 @@ class DockerNetworkState:
                    connected_services=tuple(config.get("connected_services", ())),
                    lab_subnets=tuple(config.get("lab_subnets", ())),
                    lab_service_ips=tuple(tuple(item) for item in service_ips
-                                         if isinstance(item, (list, tuple)) and len(item) == 2))
+                                         if isinstance(item, (list, tuple)) and len(item) == 2),
+                   connected_container_details=tuple(config.get("connected_container_details", ())))
 
 
 @dataclass(frozen=True)
@@ -337,12 +339,17 @@ def validate_network(scope: dict[str, Any], actual: DockerNetworkState | dict[st
         return False, "Docker internal lab network has an invalid IPAM subnet"
     if not state.policy_enforced:
         return False, "Docker internal lab network was not validated"
-    permitted_services = set(policy["lab_target_services"]) | {"artex-sandbox"}
+    permitted_services = set(policy["lab_target_services"]) | {"artex-sandbox", "artex-orchestrator"}
     connected_services = set(state.connected_services)
     if not set(policy["lab_target_services"]).issubset(connected_services):
         return False, "A configured lab target service is not attached to the internal network"
     if not connected_services.issubset(permitted_services):
-        return False, "An out-of-scope service is attached to the internal lab network"
+        out_of_scope = sorted(connected_services - permitted_services)
+        details = [detail for detail in state.connected_container_details
+                   if any(f"service={service}" in detail for service in out_of_scope)]
+        detail_text = "; ".join(details) if details else ", ".join(out_of_scope)
+        return False, ("An out-of-scope service is attached to the internal lab network: "
+                       f"{detail_text}")
     expected = set(scope["sandbox_network"]["egress_allowlist"])
     observed = set(state.egress_allowlist)
     if not state.policy_enforced:

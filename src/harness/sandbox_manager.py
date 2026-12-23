@@ -143,6 +143,7 @@ class SandboxManager:
         if not lab_subnets:
             raise RuntimeError("Docker internal lab network has no valid IPAM subnet")
         connected_services: list[str] = []
+        connected_container_details: list[str] = []
         lab_service_ips: list[tuple[str, str]] = []
         container_entries = network.get("Containers") or {}
         if not isinstance(container_entries, dict):
@@ -170,12 +171,18 @@ class SandboxManager:
                 raise RuntimeError(f"Docker returned invalid labels for a lab-network container: {exc}") from exc
             service = labels.get("com.docker.compose.service")
             role = labels.get("artex.role")
-            if not service and role != "sandbox":
+            container_name = str(container.get("Name", ""))
+            if role in {"sandbox", "orchestrator"}:
+                service = f"artex-{role}"
+            elif not service:
                 service = self._compose_service_from_container_name(
-                    str(container.get("Name", "")), policy["lab_target_services"])
+                    container_name, policy["lab_target_services"])
+            label_text = json.dumps(labels, ensure_ascii=True, sort_keys=True)
             if service:
                 connected_services.append(service)
-                if isinstance(network_endpoint, dict):
+                connected_container_details.append(
+                    f"container={container_name or container_id}, service={service}, labels={label_text}")
+                if service in policy["lab_target_services"] and isinstance(network_endpoint, dict):
                     for address_key in ("IPv4Address", "IPv6Address"):
                         raw_address = network_endpoint.get(address_key)
                         if not isinstance(raw_address, str) or not raw_address:
@@ -186,10 +193,10 @@ class SandboxManager:
                             continue
                         if (service, address) not in lab_service_ips:
                             lab_service_ips.append((service, address))
-            elif role == "sandbox":
-                connected_services.append("artex-sandbox")
             else:
-                raise RuntimeError("Unrecognized container attached to the internal lab network")
+                raise RuntimeError(
+                    "Unrecognized container attached to the internal lab network: "
+                    f"container={container_name or container_id}, labels={label_text}")
         state = DockerNetworkState(
             network_mode="internal_lab", deny_host_network=True,
             egress_allowlist=tuple(policy["egress_allowlist"]), policy_enforced=True,
@@ -197,6 +204,7 @@ class SandboxManager:
             connected_services=tuple(connected_services),
             lab_subnets=tuple(lab_subnets),
             lab_service_ips=tuple(lab_service_ips),
+            connected_container_details=tuple(connected_container_details),
         )
         allowed_actual, reason = validate_network({"sandbox_network": policy}, state)
         if not allowed_actual:

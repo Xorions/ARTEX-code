@@ -368,6 +368,71 @@ def test_sandbox_manager_rejects_malformed_non_mapping_labels(monkeypatch) -> No
         SandboxManager().network_state(policy)
 
 
+def test_sandbox_manager_allows_runner_labeled_sandbox_container(monkeypatch) -> None:
+    containers = {
+        "target-id": {"IPv4Address": "172.20.0.2/16"},
+        "worker-id": {},
+    }
+
+    def fake_run(command, **kwargs):
+        if command[1:3] == ["network", "inspect"]:
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+                "Name": "artex-lab", "Driver": "bridge", "Internal": True,
+                "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]},
+                "Containers": containers,
+            }]))
+        container_id = command[2]
+        if container_id == "target-id":
+            inspected = {"Name": "/artex-juice-shop-1",
+                         "Config": {"Labels": {"com.docker.compose.service": "juice-shop"}}}
+        else:
+            inspected = {"Name": "/artex-worker-123",
+                         "Config": {"Labels": {"artex.role": "sandbox"}}}
+        return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([inspected]))
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    policy = {"mode": "internal_lab", "deny_host_network": True, "egress_allowlist": [],
+              "lab_network_name": "artex-lab", "lab_target_services": ["juice-shop"]}
+
+    state = SandboxManager().network_state(policy)
+
+    assert set(state.connected_services) == {"juice-shop", "artex-sandbox"}
+    assert validate_network({"sandbox_network": policy}, state)[0]
+
+
+def test_sandbox_manager_reports_foreign_service_name_and_labels(monkeypatch) -> None:
+    containers = {
+        "target-id": {"IPv4Address": "172.20.0.2/16"},
+        "foreign-id": {},
+    }
+
+    def fake_run(command, **kwargs):
+        if command[1:3] == ["network", "inspect"]:
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+                "Name": "artex-lab", "Driver": "bridge", "Internal": True,
+                "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]},
+                "Containers": containers,
+            }]))
+        container_id = command[2]
+        service = "juice-shop" if container_id == "target-id" else "redis"
+        name = "/artex-juice-shop-1" if service == "juice-shop" else "/unapproved-redis-1"
+        inspected = {"Name": name,
+                     "Config": {"Labels": {"com.docker.compose.service": service}}}
+        return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([inspected]))
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    policy = {"mode": "internal_lab", "deny_host_network": True, "egress_allowlist": [],
+              "lab_network_name": "artex-lab", "lab_target_services": ["juice-shop"]}
+
+    with pytest.raises(RuntimeError) as exc:
+        SandboxManager().network_state(policy)
+
+    assert "An out-of-scope service is attached" in str(exc.value)
+    assert "container=/unapproved-redis-1" in str(exc.value)
+    assert "service=redis" in str(exc.value)
+    assert '"com.docker.compose.service": "redis"' in str(exc.value)
+
+
 @pytest.mark.parametrize("mode", ["none", "internal_lab", "labels"])
 def test_docker_json_errors_include_original_cause(monkeypatch, mode: str) -> None:
     def fake_run(command, **kwargs):
