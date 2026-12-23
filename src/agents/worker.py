@@ -25,7 +25,12 @@ from src.agents.state import (
     Intent,
     IntentStatus,
 )
-from src.harness.guardrails import evaluate_intent, scope_constraints_snapshot
+from src.harness.guardrails import (
+    DockerNetworkState,
+    evaluate_intent,
+    runtime_lab_alias_matches,
+    scope_constraints_snapshot,
+)
 from src.harness.guardrails import _target_matches
 from src.harness.output_parser import error_signature, parse_outputs
 from src.harness.sandbox_manager import SandboxNetworkStateError
@@ -144,11 +149,34 @@ class Worker:
                 result.reason = "Identical script was already run for this target asset"
                 self._save_intent(intent)
                 return result
+            tools_used = self._tools_in_script(script)
+            try:
+                actual_network = self.sandbox_manager.network_state(
+                    intent.constraints["sandbox_network"], intent.constraints["targets"])
+            except Exception as exc:
+                if self.fatal_event is not None:
+                    self.fatal_event.set()
+                log = ActionLog(intent_id=intent.id, script_hash=script_hash, tools_used=tools_used,
+                                status=ActionStatus.ERROR,
+                                error_signature=SANDBOX_NETWORK_SIGNATURE,
+                                stderr_truncated=str(exc)[-2000:], attempt_number=attempt)
+                self._record_action(result, log)
+                return self._block_environment(result, f"Unable to verify isolated Docker network: {exc}")
+            aliases = self._runtime_lab_aliases(intent, actual_network)
+            intent.constraints["runtime_lab_subnets"] = list(actual_network.lab_subnets)
+            intent.constraints["runtime_lab_service_ips"] = [list(item) for item in actual_network.lab_service_ips]
+            intent.constraints["runtime_target_aliases"] = aliases
+            if aliases:
+                self._save_intent(intent)
+                for alias in aliases:
+                    LOGGER.info(
+                        "Validated internal-lab DNS alias %s -> %s via ActionLog %s",
+                        alias["hostname"], alias["address"], alias["source_action_log_id"])
             try:
                 self._validate_script(script, intent)
             except ValueError as exc:
                 log = ActionLog(intent_id=intent.id, script_hash=script_hash,
-                                tools_used=self._tools_in_script(script),
+                                tools_used=tools_used,
                                 status=ActionStatus.SCOPE_REJECTED,
                                 error_signature="WorkerPolicyViolation:worker_script",
                                 stderr_truncated=str(exc)[-self.max_output_chars:],
@@ -170,19 +198,6 @@ class Worker:
                     "stderr_truncated": str(exc)[-self.max_output_chars:],
                 }, ensure_ascii=False)
                 continue
-            tools_used = self._tools_in_script(script)
-            try:
-                actual_network = self.sandbox_manager.network_state(
-                    intent.constraints["sandbox_network"], intent.constraints["targets"])
-            except Exception as exc:
-                if self.fatal_event is not None:
-                    self.fatal_event.set()
-                log = ActionLog(intent_id=intent.id, script_hash=script_hash, tools_used=tools_used,
-                                status=ActionStatus.ERROR,
-                                error_signature=SANDBOX_NETWORK_SIGNATURE,
-                                stderr_truncated=str(exc)[-2000:], attempt_number=attempt)
-                self._record_action(result, log)
-                return self._block_environment(result, f"Unable to verify isolated Docker network: {exc}")
             decision = evaluate_intent(intent, target, self.scope, actual_network,
                                        rate_limiter=self.rate_limiter)
             if not decision.allowed:
@@ -397,14 +412,17 @@ class Worker:
                     except ValueError as exc:
                         raise ValueError("Generated HTTP URL is malformed") from exc
                     targets = intent.constraints.get("targets", {})
-                    if hostname and (
-                        any(_target_matches(hostname, rule) for rule in targets.get("denied", []))
-                    ):
+                    if hostname and any(_target_matches(hostname, rule) for rule in targets.get("denied", [])):
                         raise ValueError(
                             f"Generated HTTP target {hostname!r} matches targets.denied and is forbidden"
                         )
                     if hostname and not any(
                         _target_matches(hostname, rule) for rule in targets.get("allowed", [])
+                    ) and not runtime_lab_alias_matches(
+                        hostname, targets, intent.constraints.get("sandbox_network", {}),
+                        intent.constraints.get("runtime_target_aliases", []),
+                        intent.constraints.get("runtime_lab_subnets", []),
+                        intent.constraints.get("runtime_lab_service_ips", []),
                     ):
                         allowed = targets.get("allowed", [])
                         original_node = self.asset_graph.get_node(intent.target_asset_id) or {}
@@ -430,6 +448,78 @@ class Worker:
                             f"Generated HTTP target {hostname!r} is outside targets.allowed "
                             f"({allowed_text})"
                         )
+
+    def _runtime_lab_aliases(self, intent: Intent, network: DockerNetworkState) -> list[dict[str, str]]:
+        """Find prior successful recon IPs that resolve an allowed target into this lab subnet."""
+        policy = intent.constraints.get("sandbox_network", {})
+        targets = intent.constraints.get("targets", {})
+        if (not isinstance(policy, dict) or policy.get("mode") != "internal_lab"
+                or not network.internal or network.network_name != policy.get("lab_network_name")
+                or not network.lab_subnets):
+            return []
+        aliases: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for action in self.exploration_graph.storage.list_action_logs():
+            if action.get("status") != ActionStatus.SUCCESS.value:
+                continue
+            tools = set(action.get("tools_used", []))
+            if not tools.intersection({"recon.dns_lookup", "recon.port_scan"}):
+                continue
+            source_intent = self.exploration_graph.storage.get_intent(action.get("intent_id", ""))
+            if not source_intent:
+                continue
+            source_node = self.asset_graph.get_node(source_intent.get("target_asset_id", "")) or {}
+            hostname = str(source_node.get("value", "")).strip().rstrip(".")
+            service_by_name = {service.casefold(): service for service in policy.get("lab_target_services", [])
+                               if isinstance(service, str)}
+            lab_service = service_by_name.get(hostname.casefold())
+            if not lab_service:
+                continue
+            if (not hostname or any(_target_matches(hostname, rule) for rule in targets.get("denied", []))
+                    or not any(_target_matches(hostname, rule) for rule in targets.get("allowed", []))):
+                continue
+            try:
+                payload = json.loads(action.get("stdout_truncated", ""))
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(payload, dict) or payload.get("status") != "ok":
+                continue
+            observed_host = payload.get("hostname", payload.get("host"))
+            if not isinstance(observed_host, str) or observed_host.strip().rstrip(".").casefold() != hostname.casefold():
+                continue
+            records = payload.get("records", [])
+            addresses = [record.get("address") for record in records
+                         if isinstance(record, dict)] if isinstance(records, list) else []
+            addresses.extend(payload.get("addresses", []) if isinstance(payload.get("addresses", []), list) else [])
+            for raw_address in addresses:
+                if not isinstance(raw_address, str):
+                    continue
+                try:
+                    address = ipaddress.ip_address(raw_address.strip())
+                except ValueError:
+                    continue
+                if any(_target_matches(str(address), rule) for rule in targets.get("denied", [])):
+                    continue
+                matching_subnets = []
+                for subnet in network.lab_subnets:
+                    try:
+                        if address in ipaddress.ip_network(subnet, strict=False):
+                            matching_subnets.append(subnet)
+                    except ValueError:
+                        continue
+                if not matching_subnets:
+                    continue
+                if (lab_service, str(address)) not in network.lab_service_ips:
+                    continue
+                key = (hostname.casefold(), str(address))
+                if key in seen:
+                    continue
+                seen.add(key)
+                aliases.append({"hostname": hostname, "address": str(address), "lab_service": lab_service,
+                                "network_name": network.network_name or "",
+                                "subnet": matching_subnets[0],
+                                "source_action_log_id": str(action.get("id", ""))})
+        return aliases
 
     @staticmethod
     def _call_name(function: ast.expr) -> str:

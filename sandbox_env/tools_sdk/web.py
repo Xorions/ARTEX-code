@@ -86,6 +86,65 @@ def _host_allowed(host: str, target_rules: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _lab_subnets(snapshot: dict[str, Any]) -> list[Any]:
+    """Return validated Docker lab subnets from trusted runtime context only."""
+    sandbox = snapshot.get("sandbox_network")
+    if not isinstance(sandbox, dict) or sandbox.get("mode") != "internal_lab" or sandbox.get("deny_host_network") is not True:
+        return []
+    values = snapshot.get("runtime_lab_subnets", [])
+    if not isinstance(values, list):
+        return []
+    result = []
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        try:
+            result.append(ipaddress.ip_network(value, strict=False))
+        except ValueError:
+            continue
+    return result
+
+
+def _runtime_lab_alias(hostname: str, snapshot: dict[str, Any]) -> bool:
+    """Check a runtime IP alias bound to an allowed hostname and internal subnet."""
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    sandbox = snapshot.get("sandbox_network", {})
+    network_name = sandbox.get("lab_network_name") if isinstance(sandbox, dict) else None
+    subnets = _lab_subnets(snapshot)
+    if not network_name or not any(address in subnet for subnet in subnets):
+        return False
+    aliases = snapshot.get("runtime_target_aliases", [])
+    if not isinstance(aliases, list):
+        return False
+    endpoint_ips = snapshot.get("runtime_lab_service_ips", [])
+    if not isinstance(endpoint_ips, list):
+        return False
+    targets = snapshot["targets"]
+    for alias in aliases:
+        if not isinstance(alias, dict) or alias.get("network_name") != network_name:
+            continue
+        original = alias.get("hostname")
+        service = alias.get("lab_service")
+        if not isinstance(original, str) or not original:
+            continue
+        if (not isinstance(service, str) or original.casefold() != service.casefold()
+                or service not in sandbox.get("lab_target_services", [])):
+            continue
+        if not any(isinstance(item, (list, tuple)) and len(item) == 2
+                   and item[0] == service and str(item[1]) == str(address) for item in endpoint_ips):
+            continue
+        if _host_allowed(original, targets["denied"]) or not _host_allowed(original, targets["allowed"]):
+            continue
+        if str(alias.get("address", "")).strip() != str(address):
+            continue
+        if alias.get("source_action_log_id") and any(address in subnet for subnet in subnets):
+            return True
+    return False
+
+
 def _validate_scoped_url(url: str, snapshot: dict[str, Any], *, redirect_hop: bool) -> str:
     """Validate a URL against denied-first target rules and redirect IP policy."""
     try:
@@ -98,20 +157,32 @@ def _validate_scoped_url(url: str, snapshot: dict[str, Any], *, redirect_hop: bo
     targets = snapshot["targets"]
     if _host_allowed(hostname, targets["denied"]):
         raise ScopeViolationError(f"Target {hostname!r} is explicitly denied by scope")
-    if not _host_allowed(hostname, targets["allowed"]):
+    hostname_allowed = _host_allowed(hostname, targets["allowed"])
+    runtime_alias = _runtime_lab_alias(hostname, snapshot)
+    if not hostname_allowed and not runtime_alias:
         raise ScopeViolationError(f"Target {hostname!r} is outside targets.allowed")
     if redirect_hop:
-        try:
-            literal = ipaddress.ip_address(hostname)
-            addresses = [literal]
-        except ValueError:
+        if runtime_alias:
+            addresses = [ipaddress.ip_address(hostname)]
+        else:
             try:
-                records = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
-                addresses = [ipaddress.ip_address(record[4][0].split("%", 1)[0]) for record in records]
-            except (OSError, ValueError) as exc:
-                raise ScopeViolationError(f"Cannot verify redirect host address: {exc}") from exc
-        if not addresses or any(not address.is_global for address in addresses):
-            raise ScopeViolationError("Redirect to a private, loopback, link-local, or reserved IP is forbidden")
+                literal = ipaddress.ip_address(hostname)
+                addresses = [literal]
+            except ValueError:
+                try:
+                    records = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+                    addresses = [ipaddress.ip_address(record[4][0].split("%", 1)[0]) for record in records]
+                except (OSError, ValueError) as exc:
+                    raise ScopeViolationError(f"Cannot verify redirect host address: {exc}") from exc
+        subnets = _lab_subnets(snapshot)
+        if not addresses or any(
+            not address.is_global and not (
+                hostname_allowed and snapshot.get("sandbox_network", {}).get("mode") == "internal_lab"
+                and any(address in subnet for subnet in subnets)
+            )
+            for address in addresses
+        ):
+            raise ScopeViolationError("Redirect to a private, loopback, link-local, or reserved IP outside the validated lab subnet is forbidden")
     return normalized
 
 

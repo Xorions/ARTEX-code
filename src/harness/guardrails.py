@@ -136,19 +136,25 @@ class DockerNetworkState:
     internal: bool = False
     network_name: str | None = None
     connected_services: tuple[str, ...] = ()
+    lab_subnets: tuple[str, ...] = ()
+    lab_service_ips: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def from_mapping(cls, config: dict[str, Any]) -> "DockerNetworkState":
         """Build a runtime network snapshot from an integration-provided mapping."""
         allowlist = config.get("egress_allowlist", ())
         valid_allowlist = isinstance(allowlist, (list, tuple)) and all(isinstance(item, str) for item in allowlist)
+        service_ips = config.get("lab_service_ips") or ()
         return cls(network_mode=str(config.get("network_mode", "")),
                    deny_host_network=config.get("deny_host_network") is True,
                    egress_allowlist=tuple(allowlist) if valid_allowlist else ("<invalid>",),
                    policy_enforced=config.get("policy_enforced") is True and valid_allowlist,
                    internal=config.get("internal") is True,
                    network_name=config.get("network_name"),
-                   connected_services=tuple(config.get("connected_services", ())))
+                   connected_services=tuple(config.get("connected_services", ())),
+                   lab_subnets=tuple(config.get("lab_subnets", ())),
+                   lab_service_ips=tuple(tuple(item) for item in service_ips
+                                         if isinstance(item, (list, tuple)) and len(item) == 2))
 
 
 @dataclass(frozen=True)
@@ -246,6 +252,54 @@ def _target_matches(target: str, rule: dict[str, str]) -> bool:
         return False
 
 
+def runtime_lab_alias_matches(target: str, targets: dict[str, Any], sandbox_network: dict[str, Any],
+                              aliases: Any, lab_subnets: Any, lab_service_ips: Any) -> bool:
+    """Accept only an IP alias bound to an allowed hostname in the internal lab."""
+    if (sandbox_network.get("mode") != "internal_lab"
+            or sandbox_network.get("deny_host_network") is not True
+            or not isinstance(aliases, list) or not isinstance(lab_subnets, list)
+            or not isinstance(lab_service_ips, list)):
+        return False
+    denied = targets.get("denied", [])
+    allowed = targets.get("allowed", [])
+    if any(_target_matches(target, rule) for rule in denied):
+        return False
+    try:
+        address = ipaddress.ip_address(target)
+    except ValueError:
+        return False
+    networks = []
+    for subnet in lab_subnets:
+        try:
+            networks.append(ipaddress.ip_network(subnet, strict=False))
+        except (TypeError, ValueError):
+            continue
+    if not any(address in network for network in networks):
+        return False
+    for alias in aliases:
+        if not isinstance(alias, dict):
+            continue
+        if alias.get("network_name") != sandbox_network.get("lab_network_name"):
+            continue
+        if str(alias.get("address", "")) != str(address) or not alias.get("source_action_log_id"):
+            continue
+        hostname = alias.get("hostname")
+        service = alias.get("lab_service")
+        if (not isinstance(hostname, str) or not hostname or not isinstance(service, str)
+                or hostname.casefold() != service.casefold()
+                or service not in sandbox_network.get("lab_target_services", [])):
+            continue
+        if not any(isinstance(item, (list, tuple)) and len(item) == 2
+                   and item[0] == service and str(item[1]) == str(address)
+                   for item in lab_service_ips):
+            continue
+        if any(_target_matches(hostname, rule) for rule in denied):
+            continue
+        if any(_target_matches(hostname, rule) for rule in allowed):
+            return True
+    return False
+
+
 def validate_network(scope: dict[str, Any], actual: DockerNetworkState | dict[str, Any] | None) -> tuple[bool, str]:
     """Verify observed Docker networking enforces host denial and no excess egress."""
     if actual is None:
@@ -274,6 +328,13 @@ def validate_network(scope: dict[str, Any], actual: DockerNetworkState | dict[st
         return False, "Docker lab network is not marked internal"
     if state.network_name != policy["lab_network_name"]:
         return False, "Docker lab network name does not match scope"
+    if not state.lab_subnets:
+        return False, "Docker internal lab network has no validated IPAM subnet"
+    try:
+        for subnet in state.lab_subnets:
+            ipaddress.ip_network(subnet, strict=False)
+    except (TypeError, ValueError):
+        return False, "Docker internal lab network has an invalid IPAM subnet"
     if not state.policy_enforced:
         return False, "Docker internal lab network was not validated"
     permitted_services = set(policy["lab_target_services"]) | {"artex-sandbox"}

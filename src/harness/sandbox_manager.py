@@ -1,7 +1,9 @@
 """Run worker scripts in isolated, resource-limited Docker containers."""
 
 import json
+import ipaddress
 import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -125,21 +127,65 @@ class SandboxManager:
             raise RuntimeError(f"Docker returned an invalid lab-network inspection: {exc}") from exc
         if network.get("Name") != network_name or network.get("Driver") != "bridge" or network.get("Internal") is not True:
             raise RuntimeError("Lab network must be the configured internal Docker bridge")
+        ipam = network.get("IPAM")
+        configs = ipam.get("Config", []) if isinstance(ipam, dict) else []
+        lab_subnets: list[str] = []
+        if isinstance(configs, list):
+            for item in configs:
+                if not isinstance(item, dict) or not isinstance(item.get("Subnet"), str):
+                    continue
+                try:
+                    normalized_subnet = str(ipaddress.ip_network(item["Subnet"], strict=False))
+                except ValueError:
+                    continue
+                if normalized_subnet not in lab_subnets:
+                    lab_subnets.append(normalized_subnet)
+        if not lab_subnets:
+            raise RuntimeError("Docker internal lab network has no valid IPAM subnet")
         connected_services: list[str] = []
-        for container_id in (network.get("Containers") or {}):
+        lab_service_ips: list[tuple[str, str]] = []
+        container_entries = network.get("Containers") or {}
+        if not isinstance(container_entries, dict):
+            raise RuntimeError("Docker lab network returned an invalid Containers mapping")
+        for container_id, network_endpoint in container_entries.items():
             inspect = subprocess.run([self.docker_binary, "inspect", container_id],
                                      capture_output=True, text=True, encoding="utf-8", errors="replace",
                                      timeout=10, check=False)
             if inspect.returncode != 0:
                 raise RuntimeError(f"Unable to verify a service attached to the lab network: {(inspect.stderr or '').strip()}")
             try:
-                labels = json.loads(inspect.stdout)[0]["Config"]["Labels"] or {}
-            except (json.JSONDecodeError, IndexError, KeyError, TypeError) as exc:
+                details = json.loads(inspect.stdout)
+                if not isinstance(details, list) or not details or not isinstance(details[0], dict):
+                    raise ValueError("expected a non-empty Docker inspect object list")
+                container = details[0]
+                config = container.get("Config")
+                labels = config.get("Labels") if isinstance(config, dict) else None
+                if labels is None:
+                    labels = {}
+                if not isinstance(labels, dict) or any(
+                    not isinstance(key, str) or not isinstance(value, str) for key, value in labels.items()
+                ):
+                    raise ValueError("Config.Labels must be a string-to-string mapping")
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
                 raise RuntimeError(f"Docker returned invalid labels for a lab-network container: {exc}") from exc
             service = labels.get("com.docker.compose.service")
             role = labels.get("artex.role")
+            if not service and role != "sandbox":
+                service = self._compose_service_from_container_name(
+                    str(container.get("Name", "")), policy["lab_target_services"])
             if service:
                 connected_services.append(service)
+                if isinstance(network_endpoint, dict):
+                    for address_key in ("IPv4Address", "IPv6Address"):
+                        raw_address = network_endpoint.get(address_key)
+                        if not isinstance(raw_address, str) or not raw_address:
+                            continue
+                        try:
+                            address = str(ipaddress.ip_interface(raw_address).ip)
+                        except ValueError:
+                            continue
+                        if (service, address) not in lab_service_ips:
+                            lab_service_ips.append((service, address))
             elif role == "sandbox":
                 connected_services.append("artex-sandbox")
             else:
@@ -149,11 +195,23 @@ class SandboxManager:
             egress_allowlist=tuple(policy["egress_allowlist"]), policy_enforced=True,
             internal=True, network_name=network_name,
             connected_services=tuple(connected_services),
+            lab_subnets=tuple(lab_subnets),
+            lab_service_ips=tuple(lab_service_ips),
         )
         allowed_actual, reason = validate_network({"sandbox_network": policy}, state)
         if not allowed_actual:
             raise RuntimeError(reason)
         return state
+
+    @staticmethod
+    def _compose_service_from_container_name(name: str, allowed_services: list[str]) -> str | None:
+        """Recognize an unlabeled Compose target only by its exact service-name pattern."""
+        normalized = name.strip().lstrip("/")
+        for service in allowed_services:
+            escaped = re.escape(service)
+            if normalized == service or re.fullmatch(rf".+[-_]{escaped}[-_]\d+", normalized):
+                return service
+        return None
 
     def run_script(self, script: str | Path, timeout_seconds: int = 120,
                    extra_args: Sequence[str] = (),

@@ -199,6 +199,56 @@ def test_http_request_requires_scope_snapshot_and_checks_method_and_initial_targ
         http_request("https://elsewhere.invalid")
 
 
+def test_http_request_accepts_only_validated_internal_lab_dns_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    snapshot = {
+        "http_policy": {"allowed_methods": ["GET"], "follow_redirects": False, "max_redirects": 0},
+        "targets": {"allowed": [{"type": "domain", "value": "juice-shop"}], "denied": []},
+        "sandbox_network": {"mode": "internal_lab", "deny_host_network": True,
+                            "lab_network_name": "artex-lab", "lab_target_services": ["juice-shop"]},
+        "runtime_lab_subnets": ["172.20.0.0/16"],
+        "runtime_lab_service_ips": [["juice-shop", "172.20.0.2"]],
+        "runtime_target_aliases": [{"hostname": "juice-shop", "address": "172.20.0.2",
+                                    "lab_service": "juice-shop",
+                                    "network_name": "artex-lab", "subnet": "172.20.0.0/16",
+                                    "source_action_log_id": "dns-action"}],
+    }
+    monkeypatch.setenv("ARTEX_SCOPE_SNAPSHOT", json.dumps(snapshot))
+    opener = SimpleNamespace(open=Mock(return_value=_response(200)))
+    monkeypatch.setattr("sandbox_env.tools_sdk.web.urllib.request.build_opener", Mock(return_value=opener))
+
+    result = http_request("http://172.20.0.2:3000/")
+
+    assert result["status"] == 200
+    assert opener.open.call_args.args[0].full_url == "http://172.20.0.2:3000/"
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda snapshot: snapshot["runtime_lab_subnets"].__setitem__(0, "172.21.0.0/16"),
+    lambda snapshot: snapshot["runtime_target_aliases"][0].__setitem__("hostname", "outside.invalid"),
+    lambda snapshot: snapshot["sandbox_network"].__setitem__("mode", "none"),
+])
+def test_http_request_rejects_unverified_or_non_lab_alias(monkeypatch: pytest.MonkeyPatch, mutate) -> None:
+    snapshot = {
+        "http_policy": {"allowed_methods": ["GET"], "follow_redirects": False, "max_redirects": 0},
+        "targets": {"allowed": [{"type": "domain", "value": "juice-shop"}], "denied": []},
+        "sandbox_network": {"mode": "internal_lab", "deny_host_network": True,
+                            "lab_network_name": "artex-lab", "lab_target_services": ["juice-shop"]},
+        "runtime_lab_subnets": ["172.20.0.0/16"],
+        "runtime_lab_service_ips": [["juice-shop", "172.20.0.2"]],
+        "runtime_target_aliases": [{"hostname": "juice-shop", "address": "172.20.0.2",
+                                    "lab_service": "juice-shop",
+                                    "network_name": "artex-lab", "subnet": "172.20.0.0/16",
+                                    "source_action_log_id": "dns-action"}],
+    }
+    mutate(snapshot)
+    monkeypatch.setenv("ARTEX_SCOPE_SNAPSHOT", json.dumps(snapshot))
+    monkeypatch.setattr("sandbox_env.tools_sdk.web.urllib.request.build_opener",
+                        lambda *args: pytest.fail("network must not open for an invalid lab alias"))
+
+    with pytest.raises(ScopeViolationError, match="outside targets.allowed"):
+        http_request("http://172.20.0.2:3000/")
+
+
 @pytest.mark.parametrize("location", ["http://127.0.0.1/admin", "https://admin.example.test/x",
                                        "https://outside.invalid/x", "javascript:alert(1)"])
 def test_http_redirect_rejects_private_denied_and_out_of_scope_targets(

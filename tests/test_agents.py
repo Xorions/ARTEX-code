@@ -296,6 +296,93 @@ def test_worker_retries_resolved_ip_with_original_allowed_hostname(scope: dict, 
     assert "not its DNS-resolved IP" in llm.prompts[1]
 
 
+def test_worker_allows_only_recon_resolved_ips_inside_validated_lab(scope: dict, memory) -> None:
+    storage, assets, exploration, asset_id = memory
+    asset_id = assets.upsert_node("seed_target", "juice-shop")
+    scope["targets"]["allowed"] = [{"type": "domain", "value": "juice-shop"}]
+    scope["sandbox_network"].update({
+        "mode": "internal_lab", "lab_network_name": "artex-lab",
+        "lab_target_services": ["juice-shop"],
+    })
+    host = str(assets.get_node(asset_id)["value"])
+    source_intent = Intent(type=IntentType.RECON, objective="Resolve allowed host", target_asset_id=asset_id,
+                           constraints=scope_constraints_snapshot(scope))
+    exploration.record_intent(source_intent)
+    source_action = ActionLog(
+        intent_id=source_intent.id, script_hash="dns-script", tools_used=["recon.dns_lookup"],
+        status=ActionStatus.SUCCESS,
+        stdout_truncated=json.dumps({"hostname": host, "status": "ok", "records": [
+            {"family": "IPv4", "address": "172.20.0.2"}], "error": None}),
+    )
+    exploration.add_action(source_action)
+
+    class LabSandbox(FakeSandbox):
+        def network_state(self, network_policy=None, targets=None):
+            return DockerNetworkState("internal_lab", True, (), True, True, "artex-lab",
+                                      ("juice-shop",), ("172.20.0.0/16",),
+                                      (("juice-shop", "172.20.0.2"),))
+
+    intent = Intent(type=IntentType.SCAN, objective="Probe the resolved lab service", target_asset_id=asset_id,
+                    constraints=scope_constraints_snapshot(scope))
+    script = "from tools_sdk.web import http_request\nprint(http_request('http://172.20.0.2:3000/'))"
+    sandbox = LabSandbox(_sandbox_result(0, stdout='{"status": 200}'))
+
+    result = Worker(FakeLLM(script, "[]"), assets, exploration, sandbox, scope).run(intent)
+
+    assert result.intent.status is IntentStatus.DONE
+    assert len(sandbox.calls) == 1
+    assert intent.constraints["runtime_target_aliases"] == [{
+        "hostname": host, "address": "172.20.0.2", "network_name": "artex-lab",
+        "subnet": "172.20.0.0/16", "lab_service": "juice-shop",
+        "source_action_log_id": source_action.id,
+    }]
+    assert storage.get_intent(intent.id)["constraints"]["runtime_target_aliases"][0]["address"] == "172.20.0.2"
+
+
+@pytest.mark.parametrize(("resolved_ip", "lab_subnet", "with_recon"), [
+    ("203.0.113.7", "172.20.0.0/16", True),
+    ("172.20.0.2", "172.20.0.0/16", False),
+])
+def test_worker_rejects_lab_alias_without_lab_ip_and_recon_evidence(
+    scope: dict, memory, resolved_ip: str, lab_subnet: str, with_recon: bool
+) -> None:
+    _, assets, exploration, asset_id = memory
+    asset_id = assets.upsert_node("seed_target", "juice-shop")
+    scope["targets"]["allowed"] = [{"type": "domain", "value": "juice-shop"}]
+    scope["sandbox_network"].update({
+        "mode": "internal_lab", "lab_network_name": "artex-lab",
+        "lab_target_services": ["juice-shop"],
+    })
+    host = str(assets.get_node(asset_id)["value"])
+    if with_recon:
+        source_intent = Intent(type=IntentType.RECON, target_asset_id=asset_id,
+                               constraints=scope_constraints_snapshot(scope))
+        exploration.record_intent(source_intent)
+        exploration.add_action(ActionLog(
+            intent_id=source_intent.id, script_hash="dns-script", tools_used=["recon.dns_lookup"],
+            status=ActionStatus.SUCCESS,
+            stdout_truncated=json.dumps({"hostname": host, "records": [{"address": resolved_ip}]}),
+        ))
+
+    class LabSandbox(FakeSandbox):
+        def network_state(self, network_policy=None, targets=None):
+            return DockerNetworkState("internal_lab", True, (), True, True, "artex-lab",
+                                      ("juice-shop",), (lab_subnet,),
+                                      (("juice-shop", resolved_ip),) if resolved_ip == "172.20.0.2" else ())
+
+    script = f"from tools_sdk.web import http_request\nprint(http_request('http://{resolved_ip}:3000/'))"
+    sandbox = LabSandbox()
+    intent = Intent(type=IntentType.SCAN, objective="Probe target", target_asset_id=asset_id,
+                    constraints=scope_constraints_snapshot(scope))
+
+    result = Worker(FakeLLM(script, script), assets, exploration, sandbox, scope).run(intent)
+
+    assert result.intent.status is IntentStatus.SKIPPED
+    assert result.actions[0].status is ActionStatus.SCOPE_REJECTED
+    assert "outside targets.allowed" in result.actions[0].stderr_truncated
+    assert sandbox.calls == []
+
+
 @pytest.mark.parametrize("script", [
     "import utils",
     "from utils import normalize_hostname",

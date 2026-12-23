@@ -113,15 +113,15 @@ def test_enforced_internal_lab_network_and_deny_all_network_are_accepted(scope: 
     scope["sandbox_network"].update({"mode": "internal_lab", "lab_network_name": "artex-lab",
                                      "lab_target_services": ["juice-shop"]})
     state = DockerNetworkState("internal_lab", True, (), True, True, "artex-lab",
-                               ("juice-shop", "artex-sandbox"))
+                               ("juice-shop", "artex-sandbox"), ("172.20.0.0/16",))
     assert validate_network(scope, state)[0]
     assert not validate_network(scope, DockerNetworkState("bridge", True, (), True))[0]
     assert not validate_network(scope, DockerNetworkState("internal_lab", True, (), True,
                                                            False, "artex-lab",
-                                                           ("juice-shop",)))[0]
+                                                           ("juice-shop",), ("172.20.0.0/16",)))[0]
     assert not validate_network(scope, DockerNetworkState("internal_lab", True, (), True,
                                                            True, "artex-lab",
-                                                           ("juice-shop", "unlisted-service")))[0]
+                                                           ("juice-shop", "unlisted-service"), ("172.20.0.0/16",)))[0]
     scope["sandbox_network"].update({"mode": "none", "lab_network_name": None,
                                      "lab_target_services": []})
     assert validate_network(scope, DockerNetworkState("none", True, (), True))[0]
@@ -302,7 +302,8 @@ def test_sandbox_manager_inspects_internal_lab_before_launch(monkeypatch, tmp_pa
         if command[1:3] == ["network", "inspect"]:
             return SimpleNamespace(returncode=0, stdout=json_module.dumps([{
                 "Name": "artex-lab", "Driver": "bridge", "Internal": True,
-                "Containers": {"target-id": {}}
+                "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]},
+                "Containers": {"target-id": {"IPv4Address": "172.20.0.2/16"}}
             }]), stderr="")
         if command[1] == "inspect":
             return SimpleNamespace(returncode=0, stdout=json_module.dumps([{
@@ -315,6 +316,7 @@ def test_sandbox_manager_inspects_internal_lab_before_launch(monkeypatch, tmp_pa
     manager = SandboxManager(host_tools_sdk_path=sdk_path)
     state = manager.network_state(policy)
     assert state.internal and state.connected_services == ("juice-shop",)
+    assert state.lab_subnets == ("172.20.0.0/16",)
     constraints = {"http_policy": {"allowed_methods": ["GET"], "follow_redirects": False,
                                    "max_redirects": 0},
                    "targets": {"allowed": [{"type": "domain", "value": "juice-shop"}], "denied": []},
@@ -325,6 +327,47 @@ def test_sandbox_manager_inspects_internal_lab_before_launch(monkeypatch, tmp_pa
     assert launch[launch.index("--label") + 1] == "artex.role=sandbox"
 
 
+def test_sandbox_manager_tolerates_missing_compose_labels_for_named_lab_service(monkeypatch) -> None:
+    def fake_run(command, **kwargs):
+        if command[1:3] == ["network", "inspect"]:
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+                "Name": "artex-lab", "Driver": "bridge", "Internal": True,
+                "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]},
+                "Containers": {"container-id": {"IPv4Address": "172.20.0.2/16"}},
+            }]))
+        return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+            "Name": "/artex-lite-juice-shop-1", "Config": {"Labels": None},
+        }]))
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    policy = {"mode": "internal_lab", "deny_host_network": True, "egress_allowlist": [],
+              "lab_network_name": "artex-lab", "lab_target_services": ["juice-shop"]}
+
+    state = SandboxManager().network_state(policy)
+
+    assert state.connected_services == ("juice-shop",)
+    assert state.lab_subnets == ("172.20.0.0/16",)
+
+
+def test_sandbox_manager_rejects_malformed_non_mapping_labels(monkeypatch) -> None:
+    def fake_run(command, **kwargs):
+        if command[1:3] == ["network", "inspect"]:
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+                "Name": "artex-lab", "Driver": "bridge", "Internal": True,
+                "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]},
+                "Containers": {"container-id": {"IPv4Address": "172.20.0.2/16"}},
+            }]))
+        return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+            "Name": "/artex-lite-juice-shop-1", "Config": {"Labels": ["invalid"]},
+        }]))
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    policy = {"mode": "internal_lab", "deny_host_network": True, "egress_allowlist": [],
+              "lab_network_name": "artex-lab", "lab_target_services": ["juice-shop"]}
+    with pytest.raises(RuntimeError, match="Config.Labels must be a string-to-string mapping"):
+        SandboxManager().network_state(policy)
+
+
 @pytest.mark.parametrize("mode", ["none", "internal_lab", "labels"])
 def test_docker_json_errors_include_original_cause(monkeypatch, mode: str) -> None:
     def fake_run(command, **kwargs):
@@ -332,7 +375,8 @@ def test_docker_json_errors_include_original_cause(monkeypatch, mode: str) -> No
         if mode == "labels" and command[1:3] == ["network", "inspect"]:
             return SimpleNamespace(returncode=0, stdout=json.dumps([{
                 "Name": "artex-lab", "Driver": "bridge", "Internal": True,
-                "Containers": {"target-id": {}},
+                "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]},
+                "Containers": {"target-id": {"IPv4Address": "172.20.0.2/16"}},
             }]))
         return SimpleNamespace(returncode=0, stdout="not valid JSON")
 
@@ -365,6 +409,7 @@ def test_container_inspect_failure_includes_docker_stderr(monkeypatch) -> None:
         if command[1:3] == ["network", "inspect"]:
             return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
                 "Name": "artex-lab", "Driver": "bridge", "Internal": True,
+                "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]},
                 "Containers": {"target-id": {}},
             }]))
         return SimpleNamespace(returncode=1, stderr="  No such container: target-id\n", stdout="")
