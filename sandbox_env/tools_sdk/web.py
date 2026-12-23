@@ -177,7 +177,8 @@ def _validate_scoped_url(url: str, snapshot: dict[str, Any], *, redirect_hop: bo
         subnets = _lab_subnets(snapshot)
         if not addresses or any(
             not address.is_global and not (
-                hostname_allowed and snapshot.get("sandbox_network", {}).get("mode") == "internal_lab"
+                (hostname_allowed or runtime_alias)
+                and snapshot.get("sandbox_network", {}).get("mode") == "internal_lab"
                 and any(address in subnet for subnet in subnets)
             )
             for address in addresses

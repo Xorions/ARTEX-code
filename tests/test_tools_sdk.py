@@ -324,6 +324,33 @@ def test_http_redirect_rejects_domain_resolving_to_private_address(monkeypatch: 
         http_request("https://api.example.test")
 
 
+def test_http_redirect_allows_only_validated_internal_lab_target_alias(
+    monkeypatch: pytest.MonkeyPatch, http_scope: dict
+) -> None:
+    http_scope["targets"] = {"allowed": [{"type": "domain", "value": "juice-shop"}], "denied": []}
+    http_scope["sandbox_network"] = {
+        "mode": "internal_lab", "deny_host_network": True, "lab_network_name": "artex-lab",
+        "lab_target_services": ["juice-shop"],
+    }
+    http_scope["runtime_lab_subnets"] = ["172.20.0.0/16"]
+    http_scope["runtime_lab_service_ips"] = [["juice-shop", "172.20.0.2"]]
+    http_scope["runtime_target_aliases"] = [{
+        "hostname": "juice-shop", "address": "172.20.0.2", "lab_service": "juice-shop",
+        "network_name": "artex-lab", "subnet": "172.20.0.0/16", "source_action_log_id": "dns-action",
+    }]
+    monkeypatch.setenv("ARTEX_SCOPE_SNAPSHOT", json.dumps(http_scope))
+    redirect = HTTPError("http://juice-shop:3000/", 302, "Found",
+                         {"Location": "http://172.20.0.2:3000/rest/health"}, None)
+    opener = SimpleNamespace(open=Mock(side_effect=[redirect, _response(200)]))
+    monkeypatch.setattr("sandbox_env.tools_sdk.web.urllib.request.build_opener", Mock(return_value=opener))
+
+    result = http_request("http://juice-shop:3000/")
+
+    assert result["status"] == 200
+    assert result["url"] == "http://172.20.0.2:3000/rest/health"
+    assert opener.open.call_count == 2
+
+
 def test_http_redirect_follows_each_in_scope_hop_and_changes_post_on_303(
     monkeypatch: pytest.MonkeyPatch, http_scope: dict
 ) -> None:

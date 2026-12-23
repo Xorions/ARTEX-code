@@ -364,7 +364,83 @@ def test_sandbox_manager_rejects_malformed_non_mapping_labels(monkeypatch) -> No
     monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
     policy = {"mode": "internal_lab", "deny_host_network": True, "egress_allowlist": [],
               "lab_network_name": "artex-lab", "lab_target_services": ["juice-shop"]}
-    with pytest.raises(RuntimeError, match="Config.Labels must be a string-to-string mapping"):
+    with pytest.raises(RuntimeError, match="Config.Labels must be a mapping with string keys"):
+        SandboxManager().network_state(policy)
+
+
+def test_sandbox_manager_ignores_malformed_unrelated_label_value(monkeypatch) -> None:
+    def fake_run(command, **kwargs):
+        if command[1:3] == ["network", "inspect"]:
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+                "Name": "artex-lab", "Driver": "bridge", "Internal": True,
+                "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]},
+                "Containers": {"container-id": {"IPv4Address": "172.20.0.2/16"}},
+            }]))
+        return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+            "Name": "/artex-lite-juice-shop-1", "Config": {"Labels": {
+                "com.docker.compose.service": "juice-shop", "unrelated.label": None,
+            }},
+        }]))
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    policy = {"mode": "internal_lab", "deny_host_network": True, "egress_allowlist": [],
+              "lab_network_name": "artex-lab", "lab_target_services": ["juice-shop"]}
+
+    state = SandboxManager().network_state(policy)
+
+    assert state.connected_services == ("juice-shop",)
+
+
+def test_sandbox_manager_ignores_only_disappeared_sandbox_container(monkeypatch) -> None:
+    network_snapshots = [
+        {"Name": "artex-lab", "Driver": "bridge", "Internal": True,
+         "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]},
+         "Containers": {"target-id": {"IPv4Address": "172.20.0.2/16"}, "sandbox-id": {}}},
+        {"Name": "artex-lab", "Driver": "bridge", "Internal": True,
+         "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]},
+         "Containers": {"target-id": {"IPv4Address": "172.20.0.2/16"}}},
+    ]
+
+    def fake_run(command, **kwargs):
+        if command[1:3] == ["network", "inspect"]:
+            snapshot = network_snapshots.pop(0)
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([snapshot]))
+        if command[2] == "sandbox-id":
+            return SimpleNamespace(returncode=1, stderr="No such container: sandbox-id", stdout="")
+        return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+            "Name": "/artex-juice-shop-1", "Config": {"Labels": {
+                "com.docker.compose.service": "juice-shop",
+            }},
+        }]))
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    policy = {"mode": "internal_lab", "deny_host_network": True, "egress_allowlist": [],
+              "lab_network_name": "artex-lab", "lab_target_services": ["juice-shop"]}
+
+    state = SandboxManager().network_state(policy)
+
+    assert state.connected_services == ("juice-shop",)
+
+
+def test_sandbox_manager_does_not_ignore_new_container_during_inspect_race(monkeypatch) -> None:
+    snapshots = [
+        {"Name": "artex-lab", "Driver": "bridge", "Internal": True,
+         "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]}, "Containers": {"sandbox-id": {}}},
+        {"Name": "artex-lab", "Driver": "bridge", "Internal": True,
+         "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]},
+         "Containers": {"sandbox-id": {}, "foreign-id": {}}},
+    ]
+
+    def fake_run(command, **kwargs):
+        if command[1:3] == ["network", "inspect"]:
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([snapshots.pop(0)]))
+        return SimpleNamespace(returncode=1, stderr="No such container: sandbox-id", stdout="")
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    policy = {"mode": "internal_lab", "deny_host_network": True, "egress_allowlist": [],
+              "lab_network_name": "artex-lab", "lab_target_services": ["juice-shop"]}
+
+    with pytest.raises(RuntimeError, match="Unable to verify a service attached"):
         SandboxManager().network_state(policy)
 
 
@@ -455,6 +531,18 @@ def test_docker_json_errors_include_original_cause(monkeypatch, mode: str) -> No
 
 
 @pytest.mark.parametrize("mode", ["none", "internal_lab"])
+def test_network_inspect_rejects_valid_json_with_wrong_shape(monkeypatch, mode: str) -> None:
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run",
+                        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout='{"Name":"artex-lab"}',
+                                                               stderr=""))
+    policy = {"mode": mode, "deny_host_network": True, "egress_allowlist": [],
+              "lab_network_name": "artex-lab", "lab_target_services": ["juice-shop"]}
+
+    with pytest.raises(RuntimeError, match="expected a non-empty Docker network object list"):
+        SandboxManager().network_state(policy)
+
+
+@pytest.mark.parametrize("mode", ["none", "internal_lab"])
 @pytest.mark.parametrize(("stderr", "stdout", "detail"), [
     ("  daemon unavailable\n", "other output", "daemon unavailable"),
     ("  \n", "  network not found\n", "network not found"),
@@ -484,7 +572,10 @@ def test_container_inspect_failure_includes_docker_stderr(monkeypatch) -> None:
               "lab_network_name": "artex-lab", "lab_target_services": ["juice-shop"]}
     with pytest.raises(RuntimeError) as exc:
         SandboxManager().network_state(policy)
-    assert str(exc.value) == "Unable to verify a service attached to the lab network: No such container: target-id"
+    assert str(exc.value) == (
+        "Unable to verify a service attached to the lab network "
+        "(container_id=target-id): No such container: target-id"
+    )
 
 
 def test_tools_sdk_path_uses_override_and_local_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -106,8 +106,10 @@ class SandboxManager:
                 raise RuntimeError(f"Unable to inspect Docker's none network: {detail}")
             try:
                 networks = json.loads(completed.stdout)
+                if not isinstance(networks, list) or not networks or not isinstance(networks[0], dict):
+                    raise ValueError("expected a non-empty Docker network object list")
                 network = networks[0]
-            except (json.JSONDecodeError, IndexError, TypeError) as exc:
+            except (json.JSONDecodeError, IndexError, TypeError, ValueError) as exc:
                 raise RuntimeError(f"Docker returned an invalid none-network inspection: {exc}") from exc
             if network.get("Name") != "none" or network.get("Driver") != "null":
                 raise RuntimeError("Docker none network is not the isolated null network")
@@ -122,8 +124,11 @@ class SandboxManager:
             detail = (completed.stderr or "").strip() or (completed.stdout or "").strip()
             raise RuntimeError(f"Unable to inspect configured Docker lab network: {detail}")
         try:
-            network = json.loads(completed.stdout)[0]
-        except (json.JSONDecodeError, IndexError, TypeError) as exc:
+            networks = json.loads(completed.stdout)
+            if not isinstance(networks, list) or not networks or not isinstance(networks[0], dict):
+                raise ValueError("expected a non-empty Docker network object list")
+            network = networks[0]
+        except (json.JSONDecodeError, IndexError, TypeError, ValueError) as exc:
             raise RuntimeError(f"Docker returned an invalid lab-network inspection: {exc}") from exc
         if network.get("Name") != network_name or network.get("Driver") != "bridge" or network.get("Internal") is not True:
             raise RuntimeError("Lab network must be the configured internal Docker bridge")
@@ -153,7 +158,50 @@ class SandboxManager:
                                      capture_output=True, text=True, encoding="utf-8", errors="replace",
                                      timeout=10, check=False)
             if inspect.returncode != 0:
-                raise RuntimeError(f"Unable to verify a service attached to the lab network: {(inspect.stderr or '').strip()}")
+                detail = (inspect.stderr or "").strip() or (inspect.stdout or "").strip()
+                # Docker Desktop can remove a one-shot container after the
+                # first network snapshot and before this inspect call.
+                # Ignore only a disappeared old entry after confirming no new
+                # attachment or network change appeared in a fresh snapshot.
+                refreshed = subprocess.run([self.docker_binary, "network", "inspect", network_name],
+                                            capture_output=True, text=True, encoding="utf-8",
+                                            errors="replace", timeout=10, check=False)
+                refresh_detail = (refreshed.stderr or "").strip() or (refreshed.stdout or "").strip()
+                disappeared = False
+                if refreshed.returncode == 0:
+                    try:
+                        refreshed_networks = json.loads(refreshed.stdout)
+                        current = refreshed_networks[0]
+                        current_entries = current.get("Containers") or {}
+                        ipam_data = current.get("IPAM")
+                        current_configs = ipam_data.get("Config", []) if isinstance(ipam_data, dict) else []
+                        current_subnets: list[str] = []
+                        valid_ipam = isinstance(current_configs, list) and bool(current_configs)
+                        if valid_ipam:
+                            for item in current_configs:
+                                if not isinstance(item, dict) or not isinstance(item.get("Subnet"), str):
+                                    valid_ipam = False
+                                    break
+                                current_subnets.append(str(ipaddress.ip_network(item["Subnet"], strict=False)))
+                        disappeared = (
+                            isinstance(current, dict)
+                            and current.get("Name") == network_name
+                            and current.get("Driver") == "bridge"
+                            and current.get("Internal") is True
+                            and valid_ipam
+                            and current_subnets == sorted(lab_subnets)
+                            and isinstance(current_entries, dict)
+                            and container_id not in current_entries
+                            and set(current_entries).issubset(container_entries)
+                        )
+                    except (json.JSONDecodeError, IndexError, TypeError, ValueError, AttributeError):
+                        disappeared = False
+                if disappeared:
+                    continue
+                raise RuntimeError(
+                    "Unable to verify a service attached to the lab network "
+                    f"(container_id={container_id}): {detail or refresh_detail or 'Docker inspect failed'}"
+                )
             try:
                 details = json.loads(inspect.stdout)
                 if not isinstance(details, list) or not details or not isinstance(details[0], dict):
@@ -163,10 +211,11 @@ class SandboxManager:
                 labels = config.get("Labels") if isinstance(config, dict) else None
                 if labels is None:
                     labels = {}
-                if not isinstance(labels, dict) or any(
-                    not isinstance(key, str) or not isinstance(value, str) for key, value in labels.items()
-                ):
-                    raise ValueError("Config.Labels must be a string-to-string mapping")
+                if not isinstance(labels, dict) or any(not isinstance(key, str) for key in labels):
+                    raise ValueError("Config.Labels must be a mapping with string keys")
+                for trusted_key in ("com.docker.compose.service", "artex.role"):
+                    if trusted_key in labels and not isinstance(labels[trusted_key], str):
+                        raise ValueError(f"Config.Labels[{trusted_key!r}] must be a string")
             except (json.JSONDecodeError, TypeError, ValueError) as exc:
                 raise RuntimeError(f"Docker returned invalid labels for a lab-network container: {exc}") from exc
             service = labels.get("com.docker.compose.service")
