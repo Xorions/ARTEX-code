@@ -2,6 +2,7 @@
 
 from dataclasses import asdict
 from datetime import datetime, timezone
+import re
 from typing import Any, Iterable
 import threading
 from uuid import uuid4
@@ -98,9 +99,44 @@ _IDENTITY_FIELDS = (
 _VOLATILE_DATA_FIELDS = {
     "evidence", "message", "description", "detail", "timestamp", "created_at",
     "action_id", "action_log_id", "source_action_log_id", "intent_id",
+    "action_ids", "occurrence_count",
 }
 _SEVERITY_RANK = {severity.value: rank for rank, severity in enumerate(FindingSeverity)}
 _CONFIDENCE_RANK = {"unconfirmed": 0, "likely": 1, "certain": 2}
+_CONNECTIVITY_FAILURE_RE = re.compile(
+    r"connection refused|connection reset|connection timed out|timed out|"
+    r"host unreachable|network unreachable|failed to resolve|could not resolve|"
+    r"name resolution|dns (?:lookup|resolution) failed|no such host|nxdomain|"
+    r"temporary failure in name resolution",
+    re.IGNORECASE,
+)
+_CLOSED_PORT_RE = re.compile(r"\b(?:tcp|udp)\s+(?:closed|filtered)\b", re.IGNORECASE)
+
+
+def calibrate_finding_severity(finding_type: str, data: dict[str, Any], evidence: str,
+                               severity: FindingSeverity) -> FindingSeverity:
+    """Keep connectivity failures, DNS failures, and closed ports informational."""
+    normalized_type = re.sub(r"[^a-z0-9]+", "_", finding_type.casefold()).strip("_")
+    state = data.get("state", data.get("port_state", ""))
+    closed_state = isinstance(state, str) and state.casefold() in {"closed", "filtered", "unreachable"}
+    closed_category = any(token in normalized_type for token in (
+        "closed_port", "port_closed", "connectivity_error", "connection_error", "dns_failure",
+        "dns_error", "resolution_failure", "unreachable",
+    ))
+    dns_records = data.get("records")
+    dns_no_records = "dns" in normalized_type and isinstance(dns_records, list) and not dns_records
+    if (closed_state or closed_category or _CLOSED_PORT_RE.search(evidence)
+            or dns_no_records or _CONNECTIVITY_FAILURE_RE.search(evidence)):
+        return FindingSeverity.INFO
+    return severity
+
+
+def _safe_finding_severity(value: Any) -> FindingSeverity:
+    """Return a supported severity, failing safely to informational for legacy data."""
+    try:
+        return value if isinstance(value, FindingSeverity) else FindingSeverity(value)
+    except (TypeError, ValueError):
+        return FindingSeverity.INFO
 
 
 def finding_identity_key(finding: dict[str, Any]) -> tuple[Any, ...]:
@@ -124,17 +160,50 @@ def finding_identity_key(finding: dict[str, Any]) -> tuple[Any, ...]:
 def merge_finding_payload(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
     """Merge duplicate observations while preserving canonical identity and evidence."""
     merged = dict(existing)
-    merged_data = dict(existing.get("data") or {})
-    for key, value in (incoming.get("data") or {}).items():
+    existing_data = existing.get("data") if isinstance(existing.get("data"), dict) else {}
+    incoming_data = incoming.get("data") if isinstance(incoming.get("data"), dict) else {}
+    merged_data = dict(existing_data)
+    for key, value in incoming_data.items():
         prior = merged_data.get(key)
         if key.casefold() == "evidence" and isinstance(prior, str) and isinstance(value, str):
             if len(value.strip()) > len(prior.strip()):
                 merged_data[key] = value
         elif key not in merged_data or prior in (None, "", [], {}):
             merged_data[key] = value
+    existing_ids = existing_data.get("action_ids", [])
+    incoming_ids = incoming_data.get("action_ids", [])
+    if not isinstance(existing_ids, list):
+        existing_ids = []
+    if not isinstance(incoming_ids, list):
+        incoming_ids = []
+    known_existing_ids = list(dict.fromkeys(
+        action_id for action_id in [*existing_ids, existing.get("source_action_log_id")]
+        if isinstance(action_id, str) and action_id
+    ))
+    known_incoming_ids = list(dict.fromkeys(
+        action_id for action_id in [*incoming_ids, incoming.get("source_action_log_id")]
+        if isinstance(action_id, str) and action_id
+    ))
+    provenance_ids = list(dict.fromkeys([*known_existing_ids, *known_incoming_ids]))
+    existing_count = existing_data.get("occurrence_count", 1)
+    incoming_count = incoming_data.get("occurrence_count", 1)
+    untracked_counts = [
+        max(0, count - len(ids)) for count, ids in ((existing_count, known_existing_ids),
+                                                     (incoming_count, known_incoming_ids))
+        if isinstance(count, int) and not isinstance(count, bool)
+    ]
+    merged_data["action_ids"] = provenance_ids
+    merged_data["occurrence_count"] = len(provenance_ids) + max(untracked_counts, default=0)
     merged["data"] = merged_data
-    old_severity = str(existing.get("severity", "info"))
-    new_severity = str(incoming.get("severity", "info"))
+    old_severity = calibrate_finding_severity(
+        str(existing.get("finding_type", "")), existing_data,
+        str(existing_data.get("evidence", "")), _safe_finding_severity(existing.get("severity", "info")),
+    ).value
+    new_severity = calibrate_finding_severity(
+        str(incoming.get("finding_type", "")), incoming_data,
+        str(incoming_data.get("evidence", "")), _safe_finding_severity(incoming.get("severity", "info")),
+    ).value
+    merged["severity"] = old_severity
     if _SEVERITY_RANK.get(new_severity, -1) > _SEVERITY_RANK.get(old_severity, -1):
         merged["severity"] = new_severity
     old_confidence = str(existing.get("confidence", "unconfirmed"))
@@ -151,13 +220,19 @@ def deduplicate_findings(findings: Iterable[dict[str, Any]]) -> list[dict[str, A
     result: list[dict[str, Any]] = []
     indexes: dict[tuple[Any, ...], int] = {}
     for finding in findings:
-        key = finding_identity_key(finding)
+        normalized = dict(finding)
+        data = normalized.get("data") if isinstance(normalized.get("data"), dict) else {}
+        normalized["severity"] = calibrate_finding_severity(
+            str(normalized.get("finding_type", "")), data,
+            str(data.get("evidence", "")), _safe_finding_severity(normalized.get("severity", "info")),
+        ).value
+        key = finding_identity_key(normalized)
         if key in indexes:
             index = indexes[key]
-            result[index] = merge_finding_payload(result[index], finding)
+            result[index] = merge_finding_payload(result[index], normalized)
         else:
             indexes[key] = len(result)
-            result.append(dict(finding))
+            result.append(normalized)
     return result
 
 

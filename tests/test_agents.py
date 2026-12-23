@@ -32,7 +32,7 @@ from src.harness.sandbox_manager import SandboxNetworkStateError
 from src.memory.asset_graph import AssetGraph
 from src.memory.exploration_graph import ExplorationGraph
 from src.memory.storage import SQLiteStorage
-from src.reporting.report_generator import build_report
+from src.reporting.report_generator import build_report, render_markdown
 from src.telemetry import RunMetrics
 
 
@@ -675,6 +675,55 @@ def test_worker_deduplicates_same_finding_across_actions_and_report(scope: dict,
     assert saved[0]["data"]["evidence"] == "3000/tcp open http"
     assert saved[0]["source_action_log_id"] == first_result.actions[0].id
     assert storage.get_action_log(saved[0]["source_action_log_id"]) is not None
+    assert saved[0]["data"]["occurrence_count"] == 2
+    assert saved[0]["data"]["action_ids"] == [first_result.actions[0].id, second_result.actions[0].id]
+    report_finding = report["findings"][0]
+    assert report_finding["occurrence_count"] == 2
+    assert report_finding["source_action_log_ids"] == [first_result.actions[0].id, second_result.actions[0].id]
+    assert len(report_finding["source_action_logs"]) == 2
+    assert "Occurrences: `2`" in render_markdown(report)
+
+
+def test_worker_calibrates_connectivity_observations_but_keeps_real_findings(scope: dict, memory) -> None:
+    storage, assets, exploration, asset_id = memory
+    intent = Intent(type=IntentType.SCAN, target_asset_id=asset_id)
+    action = ActionLog(intent_id=intent.id, script_hash="calibration", status=ActionStatus.SUCCESS)
+    exploration.add_action(action)
+    assets.add_finding(Finding(
+        source_intent_id=intent.id, source_action_log_id=action.id, asset_id=asset_id,
+        finding_type="http_connectivity", severity=FindingSeverity.MEDIUM, confidence="certain",
+        data={"port": 80, "evidence": "Connection refused to http://api.example.test:80/"},
+    ))
+    items = {"findings": [
+        {"finding_type": "http_connectivity", "severity": "medium", "confidence": "certain",
+         "asset_id": asset_id, "data": {"port": 80},
+         "evidence": "Connection refused to http://api.example.test:80/"},
+        {"finding_type": "closed_port", "severity": "high", "confidence": "certain",
+         "asset_id": asset_id, "data": {"port": 443, "state": "closed"},
+         "evidence": "443/tcp closed"},
+        {"finding_type": "dns_resolution_failure", "severity": "medium", "confidence": "certain",
+         "asset_id": asset_id, "data": {"hostname": "missing.api.example.test", "records": []},
+         "evidence": "DNS lookup failed: NXDOMAIN"},
+        {"finding_type": "exposed_admin_configuration", "severity": "high", "confidence": "certain",
+         "asset_id": asset_id, "data": {"endpoint": "/rest/admin/application-configuration"},
+         "evidence": "/rest/admin/application-configuration returned configuration details"},
+        {"finding_type": "permissive_cors_policy", "severity": "high", "confidence": "certain",
+         "asset_id": asset_id, "data": {"header_name": "Access-Control-Allow-Origin"},
+         "evidence": "Access-Control-Allow-Origin: *"},
+    ]}
+    output = (
+        "Connection refused to http://api.example.test:80/\n443/tcp closed\nDNS lookup failed: NXDOMAIN\n"
+        "/rest/admin/application-configuration returned configuration details\nAccess-Control-Allow-Origin: *"
+    )
+    result = Worker(FakeLLM(json.dumps(items)), assets, exploration, FakeSandbox(), scope)._extract_findings(
+        intent, action, output)
+
+    assert [finding.severity.value for finding in result] == ["info", "info", "info", "high", "high"]
+    assert [finding["finding_type"] for finding in storage.list_findings(asset_id)] == [
+        "http_connectivity", "closed_port", "dns_resolution_failure", "exposed_admin_configuration",
+        "permissive_cors_policy",
+    ]
+    assert storage.list_findings(asset_id)[0]["severity"] == "info"
 
 
 def test_worker_blocks_scope_rejected_target_before_sandbox(scope: dict, memory) -> None:
@@ -738,6 +787,21 @@ def test_worker_skips_duplicate_only_after_retry_budget(scope: dict, memory) -> 
 
     assert result.intent.status is IntentStatus.SKIPPED
     assert previous_hash in result.reason
+    assert len(llm.prompts) == 2
+
+
+def test_worker_caps_identical_duplicate_retries(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    previous_intent = Intent(target_asset_id=asset_id)
+    exploration.record_intent(previous_intent)
+    script_hash = hashlib.sha256("print('same')".encode()).hexdigest()
+    exploration.add_action(ActionLog(intent_id=previous_intent.id, script_hash=script_hash))
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    llm = FakeLLM("print('same')", "print('same')", "print('same')", "print('same')")
+
+    result = Worker(llm, assets, exploration, FakeSandbox(), scope, max_retries=3).run(intent)
+
+    assert result.intent.status is IntentStatus.SKIPPED
     assert len(llm.prompts) == 2
 
 

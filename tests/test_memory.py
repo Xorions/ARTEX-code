@@ -1,7 +1,7 @@
 """Unit tests for SQLite storage and graph wrappers."""
 
 from src.agents.state import ActionLog, ActionStatus, Finding, Intent
-from src.memory.asset_graph import AssetGraph
+from src.memory.asset_graph import AssetGraph, deduplicate_findings
 from src.memory.exploration_graph import ExplorationGraph
 from src.memory.storage import SQLiteStorage
 
@@ -38,6 +38,21 @@ def test_asset_graph_persists_nodes_edges_and_findings(tmp_path) -> None:
     assert loaded.has_node(host)
     assert loaded.graph.has_edge(host, port, key="has_port")
     assert finding.id in loaded.get_node(host)["finding_ids"]
+
+
+def test_report_dedup_counts_legacy_findings_by_distinct_action_ids() -> None:
+    findings = [
+        {"id": "finding-a", "asset_id": "asset", "finding_type": "open_port", "severity": "low",
+         "source_action_log_id": "action-a", "data": {"port": 3000, "evidence": "3000/tcp open"}},
+        {"id": "finding-b", "asset_id": "asset", "finding_type": "OPEN_PORT", "severity": "medium",
+         "source_action_log_id": "action-b", "data": {"port": "3000", "evidence": "3000/tcp open http"}},
+    ]
+
+    deduplicated = deduplicate_findings(findings)
+
+    assert len(deduplicated) == 1
+    assert deduplicated[0]["data"]["occurrence_count"] == 2
+    assert deduplicated[0]["data"]["action_ids"] == ["action-a", "action-b"]
 
 
 def test_exploration_anti_loop_and_circuit_breaker(tmp_path) -> None:

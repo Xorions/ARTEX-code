@@ -35,11 +35,26 @@ def build_report(asset_graph: AssetGraph, exploration_graph: ExplorationGraph,
     enriched_findings = []
     for finding in findings:
         source_id = finding.get("source_action_log_id")
+        finding_data = finding.get("data") if isinstance(finding.get("data"), dict) else {}
+        candidate_action_ids = finding_data.get("action_ids", [source_id])
+        if not isinstance(candidate_action_ids, list):
+            candidate_action_ids = [source_id]
+        source_action_log_ids = list(dict.fromkeys(
+            action_id for action_id in candidate_action_ids
+            if isinstance(action_id, str) and action_id in action_by_id
+        ))
+        raw_occurrence_count = finding_data.get("occurrence_count", len(source_action_log_ids) or 1)
+        occurrence_count = (raw_occurrence_count if isinstance(raw_occurrence_count, int)
+                            and not isinstance(raw_occurrence_count, bool) and raw_occurrence_count > 0
+                            else len(source_action_log_ids) or 1)
         enriched_findings.append({
             **finding,
             "verification_status": finding.get("status"),
             "source_action_log": action_by_id.get(source_id),
             "source_action_log_valid": bool(source_id and source_id in action_by_id),
+            "source_action_log_ids": source_action_log_ids,
+            "source_action_logs": [action_by_id[action_id] for action_id in source_action_log_ids],
+            "occurrence_count": occurrence_count,
         })
     severity_counts: dict[str, int] = {}
     status_counts: dict[str, int] = {}
@@ -149,6 +164,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"- Confidence: `{_inline(finding.get('confidence'))}`",
             f"- Verification status: `{_inline(finding.get('verification_status'))}`",
             f"- Source ActionLog ID: `{_inline(finding.get('source_action_log_id') or 'none (scope seed)')}`",
+            f"- Occurrences: `{finding.get('occurrence_count', 1)}`",
+            f"- Source ActionLog IDs: `{_inline(', '.join(finding.get('source_action_log_ids', [])) or finding.get('source_action_log_id') or 'none')}`",
             f"- Source ActionLog valid: `{finding.get('source_action_log_valid')}`",
             "",
             "Evidence and finding data:",
