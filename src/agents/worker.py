@@ -25,7 +25,10 @@ from src.agents.state import (
     Intent,
     IntentStatus,
 )
-from src.agents.surface_context import build_known_surface_context
+from src.agents.surface_context import (
+    build_known_surface_context,
+    extract_confirmed_http_endpoints,
+)
 from src.harness.guardrails import (
     DockerNetworkState,
     evaluate_intent,
@@ -41,6 +44,12 @@ from src.telemetry import RunMetrics, invoke_with_usage
 
 LOGGER = logging.getLogger("artex_lite.worker")
 SANDBOX_NETWORK_SIGNATURE = "RuntimeError:sandbox.network_state"
+BLOCKED_SDK_ATTRIBUTES = {
+    "os", "subprocess", "socket", "urllib", "requests", "shutil", "sys", "pathlib",
+    "importlib", "pkgutil", "inspect", "builtins", "Path", "open", "urlopen", "system",
+    "popen", "Popen", "run", "call", "check_output", "getaddrinfo", "read_text",
+    "write_text", "unlink", "remove",
+}
 
 
 @dataclass
@@ -110,6 +119,9 @@ class Worker:
             result.reason = "Intent is missing its HTTP policy or target scope snapshot"
             self._save_intent(intent)
             return result
+        known_surface = build_known_surface_context(
+            self.exploration_graph.storage, self.asset_graph, self.scope)
+        intent.constraints["known_http_endpoints"] = extract_confirmed_http_endpoints(known_surface)
         intent.assigned_worker_id = self.worker_id
         intent.status = IntentStatus.IN_PROGRESS
         self.exploration_graph.record_intent(intent)
@@ -389,6 +401,11 @@ class Worker:
                     )
                 if module != "json" and not module.startswith("tools_sdk"):
                     raise ValueError(f"Generated script may not import from {module or 'relative modules'}")
+                for alias in node.names:
+                    if alias.name == "*":
+                        raise ValueError("Generated script may not use wildcard imports")
+                    if alias.name in BLOCKED_SDK_ATTRIBUTES:
+                        raise ValueError(f"Generated script may not import blocked capability {alias.name}")
             elif isinstance(node, ast.Name) and node.id in {
                 "__builtins__", "__import__", "eval", "exec", "compile", "open", "input",
                 "getattr", "globals", "locals", "vars",
@@ -401,6 +418,8 @@ class Worker:
                 )
             elif isinstance(node, ast.Attribute) and node.attr.startswith("__"):
                 raise ValueError("Generated script may not use Python dunder attributes")
+            elif isinstance(node, ast.Attribute) and node.attr in BLOCKED_SDK_ATTRIBUTES:
+                raise ValueError(f"Generated script may not access blocked SDK attribute {node.attr}")
             elif isinstance(node, ast.Call) and self._call_name(node.func) == "http_request":
                 method_node = next((keyword.value for keyword in node.keywords if keyword.arg == "method"), None)
                 if method_node is None and len(node.args) > 1:

@@ -125,6 +125,31 @@ def build_known_surface_context(storage: SQLiteStorage, asset_graph: AssetGraph,
     return "\n".join(lines)
 
 
+def extract_confirmed_http_endpoints(context: str, *, maximum: int = 8) -> list[str]:
+    """Extract bounded origin URLs from the generated known-surface section.
+
+    Args:
+        context: Output from ``build_known_surface_context``.
+        maximum: Maximum number of endpoints to return.
+
+    Returns:
+        Deduplicated origin URLs in the context's stable order.
+
+    Example:
+        ``extract_confirmed_http_endpoints(context)`` returns
+        ``["http://juice-shop:3000"]`` when that endpoint was confirmed.
+    """
+    if maximum < 1:
+        raise ValueError("maximum must be positive")
+    endpoints: list[str] = []
+    for match in re.findall(r"https?://(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(?::\d{1,5})?", context):
+        if match not in endpoints:
+            endpoints.append(match)
+        if len(endpoints) >= maximum:
+            break
+    return endpoints
+
+
 def _structured_output(output: Any) -> dict[str, Any] | None:
     if not isinstance(output, str) or not output.strip():
         return None

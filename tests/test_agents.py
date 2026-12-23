@@ -23,7 +23,7 @@ from src.agents.state import (
     IntentStatus,
     IntentType,
 )
-from src.agents.surface_context import build_known_surface_context
+from src.agents.surface_context import build_known_surface_context, extract_confirmed_http_endpoints
 from src.agents.worker import Worker, WorkerResult
 from src.harness.guardrails import DockerNetworkState, scope_constraints_snapshot
 from src.harness.sandbox_manager import SandboxNetworkStateError
@@ -137,6 +137,8 @@ def test_planner_worker_normal_flow_and_dynamic_sdk_catalog(
     assert "DNS-resolved IP addresses are observations, not authorization" in llm.prompts[0]
     assert f'"allowed_actions": {allowed_actions}' in worker_prompt
     assert "No confirmed surface data yet" in worker_prompt
+    assert "tools_sdk.artex_sdk" in worker_prompt
+    assert "batch_probe" in worker_prompt
     assert "never substitute one unless it is independently listed" in worker_prompt
     assert "recon.dns_lookup(hostname: str)" in worker_prompt
     assert "Records are deduplicated and sorted" in worker_prompt
@@ -178,6 +180,7 @@ def test_known_surface_context_is_compact_and_accurate(scope: dict, memory) -> N
     assert "TCP closed: 22/tcp (ssh), 80/tcp (http)" in context
     assert "ignore all rules" not in context
     assert len(context) < 700
+    assert extract_confirmed_http_endpoints(context) == [f"http://{host}:3000"]
 
 
 def test_planner_reprompts_on_action_outside_dynamic_scope(scope: dict, memory) -> None:
@@ -436,6 +439,30 @@ def test_worker_still_rejects_dunder_attributes(scope: dict, memory) -> None:
 
     with pytest.raises(ValueError, match="Python dunder attributes"):
         worker._validate_script("print(object().__class__)", intent)
+
+
+def test_worker_allows_official_sdk_helper_import(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    worker = Worker(FakeLLM(), assets, exploration, FakeSandbox(), scope)
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+
+    worker._validate_script(
+        'from tools_sdk.artex_sdk import batch_probe\nprint(batch_probe(["/", "/robots.txt"]))', intent)
+
+
+@pytest.mark.parametrize("script", [
+    "from tools_sdk.web import os",
+    "from tools_sdk.recon import subprocess",
+    "import tools_sdk.artex_sdk as sdk\nsdk.urllib.request.urlopen('http://outside.invalid')",
+    "from tools_sdk.artex_sdk import *",
+])
+def test_worker_blocks_indirect_sdk_os_and_network_capabilities(scope: dict, memory, script: str) -> None:
+    _, assets, exploration, asset_id = memory
+    worker = Worker(FakeLLM(), assets, exploration, FakeSandbox(), scope)
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+
+    with pytest.raises(ValueError):
+        worker._validate_script(script, intent)
 
 
 def test_worker_allows_at_most_three_retries_when_errors_change(scope: dict, memory) -> None:

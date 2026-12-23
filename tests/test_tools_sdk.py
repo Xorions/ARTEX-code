@@ -9,7 +9,7 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 
-from sandbox_env.tools_sdk import dns_lookup, fetch_headers, http_probe, http_request, port_scan
+from sandbox_env.tools_sdk import artex_sdk, dns_lookup, fetch_headers, http_probe, http_request, port_scan
 from sandbox_env.tools_sdk.utils import normalize_hostname, normalize_http_url, parse_ports
 from sandbox_env.tools_sdk.web import HTTPRedirectHandler, ScopeViolationError
 
@@ -197,6 +197,59 @@ def test_http_request_requires_scope_snapshot_and_checks_method_and_initial_targ
         http_request("https://admin.example.test")
     with pytest.raises(ScopeViolationError, match="outside targets.allowed"):
         http_request("https://elsewhere.invalid")
+
+
+def test_artex_sdk_build_url_and_batch_probe_use_confirmed_active_base(
+    monkeypatch: pytest.MonkeyPatch, http_scope: dict
+) -> None:
+    http_scope["known_http_endpoints"] = ["http://api.example.test:3000"]
+    monkeypatch.setenv("ARTEX_SCOPE_SNAPSHOT", json.dumps(http_scope))
+    opener = SimpleNamespace(open=Mock(side_effect=[_response(200), _response(404)]))
+    monkeypatch.setattr("sandbox_env.tools_sdk.web.urllib.request.build_opener", Mock(return_value=opener))
+
+    assert artex_sdk.build_url("/rest/health") == "http://api.example.test:3000/rest/health"
+    results = artex_sdk.batch_probe(["/", "/robots.txt"])
+
+    assert [result["status"] for result in results] == [200, 404]
+    assert [call.args[0].full_url for call in opener.open.call_args_list] == [
+        "http://api.example.test:3000/", "http://api.example.test:3000/robots.txt"]
+    assert artex_sdk.status_code_summary(results) == {
+        "total": 2, "reachable": 2, "errors": 0, "by_status": {"200": 1, "404": 1}}
+
+
+def test_artex_sdk_http_wrappers_and_parsers(monkeypatch: pytest.MonkeyPatch, http_scope: dict) -> None:
+    monkeypatch.setenv("ARTEX_SCOPE_SNAPSHOT", json.dumps(http_scope))
+    opener = SimpleNamespace(open=Mock(side_effect=[
+        _response(200, {"Content-Security-Policy": "default-src 'self'", "X-Content-Type-Options": "nosniff"}),
+        _response(201), _response(204),
+    ]))
+    monkeypatch.setattr("sandbox_env.tools_sdk.web.urllib.request.build_opener", Mock(return_value=opener))
+
+    get_result = artex_sdk.get("http://api.example.test/products")
+    post_result = artex_sdk.post("http://api.example.test/products", json_body={"name": "item"})
+    head_result = artex_sdk.head("http://api.example.test/products")
+
+    assert [get_result["status"], post_result["status"], head_result["status"]] == [200, 201, 204]
+    assert [call.args[0].get_method() for call in opener.open.call_args_list] == ["GET", "POST", "HEAD"]
+    assert artex_sdk.check_security_headers(get_result["headers"]) == {
+        "present": ["content-security-policy", "x-content-type-options"],
+        "missing": ["strict-transport-security", "x-frame-options", "referrer-policy", "permissions-policy"],
+    }
+    assert artex_sdk.extract_json_keys('{"id":7,"name":"item"}', ["id"]) == {"id": 7}
+    assert artex_sdk.regex_match("status=200; status=404", r"status=\d+") == ["status=200", "status=404"]
+
+
+def test_artex_sdk_still_rejects_out_of_scope_targets(monkeypatch: pytest.MonkeyPatch, http_scope: dict) -> None:
+    monkeypatch.setenv("ARTEX_SCOPE_SNAPSHOT", json.dumps(http_scope))
+    monkeypatch.setattr("sandbox_env.tools_sdk.web.urllib.request.build_opener",
+                        lambda *args: pytest.fail("network must not open for an out-of-scope URL"))
+
+    with pytest.raises(ScopeViolationError, match="outside targets.allowed"):
+        artex_sdk.get("https://outside.invalid/")
+    with pytest.raises(ValueError, match="relative"):
+        artex_sdk.build_url("//outside.invalid/path", base_url="https://api.example.test")
+    with pytest.raises(ValueError, match="at most 20"):
+        artex_sdk.batch_probe(["/"] * 21)
 
 
 def test_http_request_accepts_only_validated_internal_lab_dns_alias(monkeypatch: pytest.MonkeyPatch) -> None:

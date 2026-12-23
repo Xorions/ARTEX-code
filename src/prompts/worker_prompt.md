@@ -49,6 +49,14 @@ SDK catalog:
 
 {tool_catalog}
 
+Compact helper examples: import from `tools_sdk.artex_sdk`. Use
+`base = build_url("/path")` to prefer a confirmed active scheme/port,
+`batch_probe(["/", "/robots.txt"])` for up to 20 sequential scoped paths,
+and `check_security_headers(result["headers"])` or
+`status_code_summary(results)` for compact summaries. Helpers call the scoped
+HTTP SDK for every request; use `extract_json_keys(...)` and `regex_match(...)`
+for response parsing. All helper HTTP URLs still pass current scope checks.
+
 Intent:
 
 {intent_json}
