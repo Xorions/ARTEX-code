@@ -300,6 +300,7 @@ def _run_application(
         unsuccessful_actions = 0
         failed_intents = 0
         skipped_intents = 0
+        consecutive_skipped_cycles = 0
         for cycle in range(1, iteration_limit + 1):
             if stop_event is not None and stop_event.is_set():
                 LOGGER.info("Stop requested before cycle %d", cycle)
@@ -321,9 +322,16 @@ def _run_application(
                     failed_intents += 1
                 elif result.intent.status is IntentStatus.SKIPPED:
                     skipped_intents += 1
+            all_intents_skipped = bool(results) and all(
+                result.intent.status is IntentStatus.SKIPPED for result in results)
+            consecutive_skipped_cycles = consecutive_skipped_cycles + 1 if all_intents_skipped else 0
             if fatal_event.is_set() or any(result.fatal_error for result in results):
                 fatal_event.set()
                 LOGGER.error("Run stopped by circuit breaker: RuntimeError:sandbox.network_state")
+                break
+            if consecutive_skipped_cycles >= 2:
+                LOGGER.warning("Stopping after %d consecutive cycles with only duplicate-script skips",
+                               consecutive_skipped_cycles)
                 break
             LOGGER.info("Cycle %d/%d completed with %d Intent(s)", cycle, iteration_limit, len(intents))
             if not intents:

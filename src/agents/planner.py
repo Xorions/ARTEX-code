@@ -51,6 +51,12 @@ class Planner:
             if action.get("status") == "scope_rejected"
             and "actions.allowed" in str(action.get("stderr_truncated", ""))
         ][-5:]
+        recent_completed_or_skipped_intents = [
+            {"type": item.get("type"), "target_asset_id": item.get("target_asset_id"),
+             "objective": str(item.get("objective", ""))[:160], "status": item.get("status")}
+            for item in self.exploration_graph.storage.list_intents()
+            if item.get("status") in {"done", "skipped"}
+        ][-12:]
         known_surface = build_known_surface_context(self.asset_graph.storage, self.asset_graph, self.scope)
         request = {
             "asset_graph": snapshot,
@@ -60,6 +66,7 @@ class Planner:
                       "actions": {"allowed": allowed_actions, "denied": denied_actions},
                       "http_policy": self.scope.get("http_policy", {})},
             "recent_scope_rejections": recent_scope_rejections,
+            "recent_completed_or_skipped_intents": recent_completed_or_skipped_intents,
         }
         if self.initial_objective:
             request["initial_objective"] = self.initial_objective

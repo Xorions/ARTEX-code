@@ -317,15 +317,18 @@ def test_run_outcome_uses_current_run_actions(tmp_path: Path, statuses, fatal: b
 def test_run_with_only_skipped_intents_returns_failure(tmp_path: Path) -> None:
     scope_path = _write_valid_scope(tmp_path)
     result = WorkerResult(intent=Intent(target_asset_id="test", status=IntentStatus.SKIPPED))
+    calls = []
 
     class Workflow:
         def invoke(self, state):
-            return {"intents": [], "worker_results": [result]}
+            calls.append(1)
+            return {"intents": [object()], "worker_results": [result]}
 
     code = run_application(_settings(scope_path, tmp_path / "memory.sqlite"),
                            llm_factory=lambda *_: object(), sandbox_factory=lambda **_: object(),
-                           workflow_builder=lambda *_: Workflow())
+                           workflow_builder=lambda *_: Workflow(), max_iterations=5)
     assert code == 1
+    assert len(calls) == 2
 
 
 def test_settings_load_dotenv_and_enforce_safe_bounds(tmp_path: Path) -> None:

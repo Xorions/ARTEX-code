@@ -72,6 +72,12 @@ class SQLiteStorage:
             row = self.connection.execute("SELECT data FROM intents WHERE id=?", (intent_id,)).fetchone()
             return self._decode(row[0]) if row else None
 
+    def list_intents(self) -> list[dict[str, Any]]:
+        """Return stored Intents in insertion/update order, oldest first."""
+        with self._lock:
+            rows = self.connection.execute("SELECT data FROM intents ORDER BY rowid")
+            return [self._decode(row[0]) for row in rows]
+
     def save_action_log(self, action_log: ActionLog) -> None:
         """Insert or replace an ActionLog."""
         with self._lock:

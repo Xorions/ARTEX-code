@@ -205,6 +205,28 @@ def test_planner_reprompts_on_action_outside_dynamic_scope(scope: dict, memory) 
     assert 'actions.allowed: ["recon"]' in llm.prompts[1]
 
 
+def test_planner_includes_recent_done_and_skipped_intents(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    exploration.record_intent(Intent(type=IntentType.RECON, target_asset_id=asset_id,
+                                     objective="completed objective", status=IntentStatus.DONE))
+    exploration.record_intent(Intent(type=IntentType.SCAN, target_asset_id=asset_id,
+                                     objective="s" * 200, status=IntentStatus.SKIPPED))
+    exploration.record_intent(Intent(type=IntentType.RECON, target_asset_id=asset_id,
+                                     objective="not completed", status=IntentStatus.PENDING))
+    llm = FakeLLM('{"intents": []}')
+
+    Planner(llm, assets, exploration, scope).plan()
+
+    request_text = llm.prompts[0].split("Current state (JSON):\n", 1)[1]
+    request = json.loads(request_text)
+    recent = request["recent_completed_or_skipped_intents"]
+    assert [item["status"] for item in recent] == ["done", "skipped"]
+    assert recent[0]["objective"] == "completed objective"
+    assert len(recent[1]["objective"]) == 160
+    assert all(set(item) == {"type", "target_asset_id", "objective", "status"} for item in recent)
+    assert "Avoid repeating the same type, target, and objective combinations" in llm.prompts[0]
+
+
 def test_planner_does_not_dispatch_forced_verify_outside_scope(scope: dict, memory, caplog) -> None:
     _, assets, exploration, asset_id = memory
     scope["actions"]["allowed"] = ["recon", "scan"]
@@ -416,7 +438,7 @@ def test_worker_rejects_lab_alias_without_lab_ip_and_recon_evidence(
     intent = Intent(type=IntentType.SCAN, objective="Probe target", target_asset_id=asset_id,
                     constraints=scope_constraints_snapshot(scope))
 
-    result = Worker(FakeLLM(script, script), assets, exploration, sandbox, scope).run(intent)
+    result = Worker(FakeLLM(script, script, script, script), assets, exploration, sandbox, scope).run(intent)
 
     assert result.intent.status is IntentStatus.SKIPPED
     assert result.actions[0].status is ActionStatus.SCOPE_REJECTED
@@ -659,7 +681,9 @@ def test_worker_honors_additional_denials_in_intent_scope_snapshot(scope: dict, 
     assert not sandbox.calls
 
 
-def test_worker_skips_identical_script_hash(scope: dict, memory, caplog: pytest.LogCaptureFixture) -> None:
+def test_worker_retries_materially_different_script_after_duplicate(
+    scope: dict, memory, caplog: pytest.LogCaptureFixture
+) -> None:
     _, assets, exploration, asset_id = memory
     previous_intent = Intent(target_asset_id=asset_id)
     exploration.record_intent(previous_intent)
@@ -667,15 +691,34 @@ def test_worker_skips_identical_script_hash(scope: dict, memory, caplog: pytest.
                              script_hash=hashlib.sha256("print('same')".encode()).hexdigest())
     exploration.add_action(previous_log)
     intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
-    llm = FakeLLM("print('same')")
-    sandbox = FakeSandbox()
+    llm = FakeLLM("print('same')", "print('different')")
+    sandbox = FakeSandbox(_sandbox_result(1, stderr="stop after duplicate retry"))
     with caplog.at_level(logging.WARNING, logger="src.agents.worker"):
-        result = Worker(llm, assets, exploration, sandbox, scope).run(intent)
-    assert result.intent.status is IntentStatus.SKIPPED
-    assert not sandbox.calls
+        result = Worker(llm, assets, exploration, sandbox, scope, max_retries=1).run(intent)
+    assert result.intent.status is IntentStatus.FAILED
+    assert len(llm.prompts) == 2
+    assert "DuplicateScript:worker" in llm.prompts[1]
+    assert "materially different" in llm.prompts[1]
+    assert len(sandbox.calls) == 1 and sandbox.calls[0]["script"] == "print('different')"
     assert f"Intent {intent.id}" in caplog.text
     assert f"target {asset_id}" in caplog.text
     assert previous_log.script_hash in caplog.text
+
+
+def test_worker_skips_duplicate_only_after_retry_budget(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    previous_intent = Intent(target_asset_id=asset_id)
+    exploration.record_intent(previous_intent)
+    previous_hash = hashlib.sha256("print('same')".encode()).hexdigest()
+    exploration.add_action(ActionLog(intent_id=previous_intent.id, script_hash=previous_hash))
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    llm = FakeLLM("print('same')", "print('same')")
+
+    result = Worker(llm, assets, exploration, FakeSandbox(), scope, max_retries=1).run(intent)
+
+    assert result.intent.status is IntentStatus.SKIPPED
+    assert previous_hash in result.reason
+    assert len(llm.prompts) == 2
 
 
 def test_worker_logs_script_generation_exception(scope: dict, memory, caplog: pytest.LogCaptureFixture) -> None:

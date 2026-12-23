@@ -160,10 +160,22 @@ class Worker:
             normalized_script = "".join(script.split())
             script_hash = hashlib.sha256(normalized_script.encode("utf-8")).hexdigest()
             if self.exploration_graph.has_run_script(intent.target_asset_id, script_hash):
-                LOGGER.warning("Worker skipped duplicate script for Intent %s target %s script_hash=%s",
+                duplicate_message = (
+                    f"Script hash {script_hash} was already run for this target. Generate a materially different "
+                    "script for the same objective, such as checking another relevant endpoint, parameter, or "
+                    "condition; do not change wording alone."
+                )
+                LOGGER.warning("Worker detected duplicate script for Intent %s target %s script_hash=%s",
                                intent.id, intent.target_asset_id, script_hash)
+                if attempt < last_attempt:
+                    retry_context = json.dumps({
+                        "error_signature": "DuplicateScript:worker",
+                        "message": duplicate_message,
+                        "script_hash": script_hash,
+                    }, ensure_ascii=False)
+                    continue
                 intent.status = IntentStatus.SKIPPED
-                result.reason = "Identical script was already run for this target asset"
+                result.reason = duplicate_message
                 self._save_intent(intent)
                 return result
             tools_used = self._tools_in_script(script)
