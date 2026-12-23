@@ -21,6 +21,15 @@ Rules:
   sandbox. Define any small helper functions inline in your script.
 - Import only `json` from the Python standard library and the documented
   `tools_sdk` modules. Do not rely on any other standard library module.
+- Available imports are `json` and `tools_sdk.artex_sdk`, `tools_sdk.recon`,
+  and `tools_sdk.web`. The SDK API includes `artex_sdk.build_url`, `get`,
+  `post`, `head`, `batch_probe`, `extract_json_keys`, `status_code_summary`,
+  `check_security_headers`, and `regex_match`; `recon.dns_lookup` and
+  `recon.port_scan`; and `web.http_request`, `http_probe`, and `fetch_headers`.
+  `utils`, `tools_sdk.utils`,
+  arbitrary `tools_sdk.*` modules, and undocumented SDK names are unavailable.
+- Nothing is pre-imported: import `json` before `json.dumps`, and import each
+  SDK module or function before use. Never access dunder attributes (`__...__`).
 - Keep the script short, non-destructive, and bounded. No exploit execution,
   DoS, exfiltration, or live credential guessing.
 - The scope snapshot is mounted at runtime by the harness. Never attempt to
@@ -73,6 +82,10 @@ Other compact helpers: `artex_sdk.get/post/head`,
 `artex_sdk.check_security_headers(result["headers"])`,
 `artex_sdk.extract_json_keys(...)`, and `artex_sdk.regex_match(...)`.
 Every helper HTTP request still passes the scoped HTTP SDK.
+
+Pre-execution validation checks imports, common missing SDK/JSON imports, and
+dunder access. If it returns an actionable policy error, correct the indicated
+import or reference before retrying; do not work around the check.
 
 Intent:
 

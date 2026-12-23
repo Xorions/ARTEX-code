@@ -156,6 +156,10 @@ def test_planner_worker_normal_flow_and_dynamic_sdk_catalog(
     assert "include `import json`" in worker_prompt
     assert "Import `port_scan` from" in worker_prompt
     assert "it is not in" in worker_prompt and "tools_sdk.artex_sdk" in worker_prompt
+    assert "utils.normalize_hostname" not in worker_prompt
+    assert "Available imports are `json` and `tools_sdk.artex_sdk`" in worker_prompt
+    assert "artex_sdk.build_url" in worker_prompt and "recon.port_scan" in worker_prompt
+    assert "Never access dunder attributes (`__...__`)" in worker_prompt
     assert storage.get_action_log(result.actions[0].id) is not None
 
 
@@ -467,6 +471,22 @@ def test_worker_still_rejects_dunder_attributes(scope: dict, memory) -> None:
 
     with pytest.raises(ValueError, match="Python dunder attributes"):
         worker._validate_script("print(object().__class__)", intent)
+
+
+@pytest.mark.parametrize(("script", "message"), [
+    ("print(json.dumps({}))", "add `import json` before using json.*"),
+    ("print(artex_sdk.batch_probe([]))", "`artex_sdk` is not preloaded"),
+    ("print(port_scan('juice-shop'))", "Tools SDK function `port_scan` is not imported"),
+    ("from tools_sdk.scan import port_scan", "Unknown or unavailable Tools SDK module"),
+    ("from tools_sdk import utils", "`utils` is not an available Worker SDK module"),
+])
+def test_worker_reports_actionable_import_errors(scope: dict, memory, script: str, message: str) -> None:
+    _, assets, exploration, asset_id = memory
+    worker = Worker(FakeLLM(), assets, exploration, FakeSandbox(), scope)
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+
+    with pytest.raises(ValueError, match=re.escape(message)):
+        worker._validate_script(script, intent)
 
 
 def test_worker_allows_official_sdk_helper_import(scope: dict, memory) -> None:

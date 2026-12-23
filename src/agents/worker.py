@@ -50,6 +50,23 @@ BLOCKED_SDK_ATTRIBUTES = {
     "popen", "Popen", "run", "call", "check_output", "getaddrinfo", "read_text",
     "write_text", "unlink", "remove",
 }
+SDK_IMPORTS = {
+    "tools_sdk": {"artex_sdk", "recon", "web", "dns_lookup", "port_scan", "fetch_headers",
+                  "http_probe", "http_request"},
+    "tools_sdk.artex_sdk": {"build_url", "get", "post", "head", "batch_probe", "extract_json_keys",
+                            "status_code_summary", "check_security_headers", "regex_match"},
+    "tools_sdk.recon": {"dns_lookup", "port_scan"},
+    "tools_sdk.web": {"http_request", "http_probe", "fetch_headers"},
+}
+SDK_MODULE_NAMES = {"artex_sdk", "recon", "web"}
+SDK_FUNCTIONS = {
+    "build_url": "tools_sdk.artex_sdk", "get": "tools_sdk.artex_sdk", "post": "tools_sdk.artex_sdk",
+    "head": "tools_sdk.artex_sdk", "batch_probe": "tools_sdk.artex_sdk",
+    "extract_json_keys": "tools_sdk.artex_sdk", "status_code_summary": "tools_sdk.artex_sdk",
+    "check_security_headers": "tools_sdk.artex_sdk", "regex_match": "tools_sdk.artex_sdk",
+    "dns_lookup": "tools_sdk.recon", "port_scan": "tools_sdk.recon",
+    "fetch_headers": "tools_sdk.web", "http_probe": "tools_sdk.web", "http_request": "tools_sdk.web",
+}
 
 
 @dataclass
@@ -358,7 +375,8 @@ class Worker:
         """Discover installed SDK functions and include live signatures/docstrings."""
         package = importlib.import_module("sandbox_env.tools_sdk")
         package_path = Path(__file__).parents[2] / "sandbox_env" / "tools_sdk"
-        modules = sorted(info.name for info in pkgutil.iter_modules([str(package_path)]))
+        modules = sorted(info.name for info in pkgutil.iter_modules([str(package_path)])
+                         if info.name in SDK_MODULE_NAMES)
         sections: list[str] = []
         for module_name in modules:
             if module_name.startswith("_"):
@@ -380,7 +398,7 @@ class Worker:
         package_path = Path(__file__).parents[2] / "sandbox_env" / "tools_sdk"
         used: list[str] = []
         for info in pkgutil.iter_modules([str(package_path)]):
-            if info.name.startswith("_"):
+            if info.name not in SDK_MODULE_NAMES:
                 continue
             module = importlib.import_module(f"sandbox_env.tools_sdk.{info.name}")
             for name, function in inspect.getmembers(module, inspect.isfunction):
@@ -393,11 +411,23 @@ class Worker:
         return used
 
     def _validate_script(self, script: str, intent: Intent) -> None:
-        """Reject generated code that can bypass the SDK's target/method policy."""
+        """Reject unsafe or malformed imports and SDK calls before policy evaluation."""
         try:
             tree = ast.parse(script)
         except SyntaxError as exc:
             raise ValueError(f"Generated script has invalid Python syntax: {exc.msg}") from exc
+        imported_names: set[str] = set()
+        locally_defined: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported_names.update(alias.asname or alias.name for alias in node.names if alias.name != "*")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                locally_defined.add(node.name)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                locally_defined.add(node.id)
+
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -406,7 +436,13 @@ class Worker:
                             "Generated script may not import or reference `utils`: no utils module exists "
                             "in the sandbox; define helper functions inline without `utils`."
                         )
-                    if alias.name != "json" and not alias.name.startswith("tools_sdk"):
+                    if alias.name != "json" and alias.name != "tools_sdk" \
+                            and alias.name not in SDK_IMPORTS:
+                        if alias.name.startswith("tools_sdk."):
+                            raise ValueError(
+                                f"Unknown Tools SDK module {alias.name!r}; available modules are "
+                                "tools_sdk.artex_sdk, tools_sdk.recon, and tools_sdk.web."
+                            )
                         raise ValueError(f"Generated script may not import {alias.name}")
             elif isinstance(node, ast.ImportFrom):
                 module = node.module or ""
@@ -415,11 +451,27 @@ class Worker:
                         "Generated script may not import or reference `utils`: no utils module exists "
                         "in the sandbox; define helper functions inline without `utils`."
                     )
-                if module != "json" and not module.startswith("tools_sdk"):
+                if module != "json" and module not in SDK_IMPORTS:
+                    if module.startswith("tools_sdk"):
+                        raise ValueError(
+                            f"Unknown or unavailable Tools SDK module {module!r}; use "
+                            "tools_sdk.artex_sdk, tools_sdk.recon, or tools_sdk.web."
+                        )
                     raise ValueError(f"Generated script may not import from {module or 'relative modules'}")
                 for alias in node.names:
                     if alias.name == "*":
                         raise ValueError("Generated script may not use wildcard imports")
+                    if module == "tools_sdk" and alias.name == "utils":
+                        raise ValueError(
+                            "`utils` is not an available Worker SDK module; use tools_sdk.artex_sdk, "
+                            "tools_sdk.recon, or tools_sdk.web, or define a small helper inline."
+                        )
+                    if module in SDK_IMPORTS and alias.name not in SDK_IMPORTS[module]:
+                        raise ValueError(
+                            f"Unknown Tools SDK name {module}.{alias.name}; import only names listed "
+                            "in the Worker SDK catalog. For HTTP helpers, use tools_sdk.artex_sdk; "
+                            "for port_scan/dns_lookup, use tools_sdk.recon."
+                        )
                     if alias.name in BLOCKED_SDK_ATTRIBUTES:
                         raise ValueError(f"Generated script may not import blocked capability {alias.name}")
             elif isinstance(node, ast.Name) and node.id in {
@@ -432,6 +484,20 @@ class Worker:
                     "Generated script may not reference `utils`: no utils module exists in the sandbox; "
                     "define helper functions inline without `utils`."
                 )
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                if node.id == "json" and node.id not in imported_names:
+                    raise ValueError("`json` is not preloaded in the sandbox; add `import json` before using json.*.")
+                if node.id in {"artex_sdk", "recon", "web"} and node.id not in imported_names:
+                    raise ValueError(
+                        f"`{node.id}` is not preloaded in the sandbox; import it explicitly, for example "
+                        f"`from tools_sdk import {node.id}`."
+                    )
+                if node.id in SDK_FUNCTIONS and node.id not in imported_names and node.id not in locally_defined:
+                    module = SDK_FUNCTIONS[node.id]
+                    raise ValueError(
+                        f"Tools SDK function `{node.id}` is not imported; use `from {module} import {node.id}` "
+                        f"or import the module before calling `{node.id}(...)`."
+                    )
             elif isinstance(node, ast.Attribute) and node.attr.startswith("__"):
                 raise ValueError("Generated script may not use Python dunder attributes")
             elif isinstance(node, ast.Attribute) and node.attr in BLOCKED_SDK_ATTRIBUTES:
