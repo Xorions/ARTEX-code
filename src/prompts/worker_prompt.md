@@ -49,13 +49,24 @@ SDK catalog:
 
 {tool_catalog}
 
-Compact helper examples: import from `tools_sdk.artex_sdk`. Use
-`base = build_url("/path")` to prefer a confirmed active scheme/port,
-`batch_probe(["/", "/robots.txt"])` for up to 20 sequential scoped paths,
-and `check_security_headers(result["headers"])` or
-`status_code_summary(results)` for compact summaries. Helpers call the scoped
-HTTP SDK for every request; use `extract_json_keys(...)` and `regex_match(...)`
-for response parsing. All helper HTTP URLs still pass current scope checks.
+The helper module must be imported before use. `recon.port_scan` is implemented
+in `tools_sdk.recon`; never import a bare `recon` package. Exact example:
+
+```python
+import json
+from tools_sdk import artex_sdk, recon
+
+base = artex_sdk.build_url("/rest/health")
+probes = artex_sdk.batch_probe(["/", "/robots.txt"], base_url=base)
+scan = recon.port_scan("juice-shop", ports="3000")
+print(json.dumps({{"probes": artex_sdk.status_code_summary(probes),
+                  "open_ports": scan["ports"]}}))
+```
+
+Other compact helpers: `artex_sdk.get/post/head`,
+`artex_sdk.check_security_headers(result["headers"])`,
+`artex_sdk.extract_json_keys(...)`, and `artex_sdk.regex_match(...)`.
+Every helper HTTP request still passes the scoped HTTP SDK.
 
 Intent:
 

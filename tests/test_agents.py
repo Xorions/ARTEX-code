@@ -3,11 +3,13 @@
 import json
 import logging
 import hashlib
+import re
 import sys
 import types
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -137,7 +139,7 @@ def test_planner_worker_normal_flow_and_dynamic_sdk_catalog(
     assert "DNS-resolved IP addresses are observations, not authorization" in llm.prompts[0]
     assert f'"allowed_actions": {allowed_actions}' in worker_prompt
     assert "No confirmed surface data yet" in worker_prompt
-    assert "tools_sdk.artex_sdk" in worker_prompt
+    assert "from tools_sdk import artex_sdk, recon" in worker_prompt
     assert "batch_probe" in worker_prompt
     assert "never substitute one unless it is independently listed" in worker_prompt
     assert "recon.dns_lookup(hostname: str)" in worker_prompt
@@ -448,6 +450,45 @@ def test_worker_allows_official_sdk_helper_import(scope: dict, memory) -> None:
 
     worker._validate_script(
         'from tools_sdk.artex_sdk import batch_probe\nprint(batch_probe(["/", "/robots.txt"]))', intent)
+
+
+def test_worker_prompt_example_imports_and_runs_official_sdk_modules(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], scope: dict, memory
+) -> None:
+    _, assets, exploration, asset_id = memory
+    asset_id = assets.upsert_node("seed_target", "juice-shop")
+    scope["targets"]["allowed"] = [{"type": "domain", "value": "juice-shop"}]
+    prompt = (Path(__file__).resolve().parents[1] / "src" / "prompts" / "worker_prompt.md").read_text(
+        encoding="utf-8")
+    sample = next(block for block in re.findall(r"```python\s*(.*?)```", prompt, flags=re.S)
+                  if "artex_sdk.batch_probe" in block)
+    sample = sample.replace("{{", "{").replace("}}", "}")
+    worker = Worker(FakeLLM(), assets, exploration, FakeSandbox(), scope)
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    worker._validate_script(sample, intent)
+
+    sdk_root = Path(__file__).resolve().parents[1] / "sandbox_env"
+    monkeypatch.syspath_prepend(str(sdk_root))
+    monkeypatch.setenv("ARTEX_SCOPE_SNAPSHOT", json.dumps({
+        "http_policy": {"allowed_methods": ["GET"], "follow_redirects": False, "max_redirects": 0},
+        "targets": {"allowed": [{"type": "domain", "value": "juice-shop"}], "denied": []},
+        "known_http_endpoints": ["http://juice-shop:3000"],
+    }))
+    response = SimpleNamespace(status=200, code=200, reason="OK", headers={"Content-Type": "text/plain"},
+                               close=lambda: None)
+    monkeypatch.setattr("tools_sdk.web.urllib.request.build_opener",
+                        lambda *args: SimpleNamespace(open=lambda *args, **kwargs: response))
+    nmap_xml = ('<nmaprun><host><address addr="172.20.0.2" addrtype="ipv4"/><ports>'
+                '<port protocol="tcp" portid="3000"><state state="open"/>'
+                '<service name="http"/></port></ports></host></nmaprun>')
+    monkeypatch.setattr("tools_sdk.recon.subprocess.run",
+                        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=nmap_xml, stderr=""))
+
+    exec(sample, {})
+
+    output = capsys.readouterr().out
+    assert '"reachable": 2' in output
+    assert '"port": 3000' in output
 
 
 @pytest.mark.parametrize("script", [
