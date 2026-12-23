@@ -271,7 +271,7 @@ def _run_application(
         storage = storage_factory(database_path)
         metrics.storage_ready = True
         asset_graph = AssetGraph(storage)
-        exploration_graph = ExplorationGraph(storage)
+        exploration_graph = ExplorationGraph(storage, run_id=metrics.run_id)
         seed_ids = seed_asset_graph_from_scope(scope, asset_graph)
         LOGGER.info("Validated scope and initialized %d seed target(s)", len(seed_ids))
 

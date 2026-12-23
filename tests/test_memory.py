@@ -55,6 +55,30 @@ def test_report_dedup_counts_legacy_findings_by_distinct_action_ids() -> None:
     assert deduplicated[0]["data"]["action_ids"] == ["action-a", "action-b"]
 
 
+def test_script_hash_deduplication_is_scoped_to_run_id() -> None:
+    store = SQLiteStorage(":memory:")
+    old_intent = Intent(target_asset_id="asset-1")
+    store.save_intent(old_intent)
+    store.save_action_log(ActionLog(intent_id=old_intent.id, script_hash="same-script"))
+
+    first_run = ExplorationGraph(store, run_id="run-one")
+    assert not first_run.has_run_script("asset-1", "same-script")
+    current_intent = Intent(target_asset_id="asset-1")
+    first_run.record_intent(current_intent)
+    first_run.add_action(ActionLog(intent_id=current_intent.id, script_hash="same-script"))
+    assert first_run.has_run_script("asset-1", "same-script")
+    resumed_run = ExplorationGraph(store, run_id="run-one")
+    assert resumed_run.has_run_script("asset-1", "same-script")
+
+    second_run = ExplorationGraph(store, run_id="run-two")
+    assert not second_run.has_run_script("asset-1", "same-script")
+    second_intent = Intent(target_asset_id="asset-1")
+    second_run.record_intent(second_intent)
+    second_run.add_action(ActionLog(intent_id=second_intent.id, script_hash="same-script"))
+    assert second_run.has_run_script("asset-1", "same-script")
+    store.close()
+
+
 def test_exploration_anti_loop_and_circuit_breaker(tmp_path) -> None:
     store = SQLiteStorage(tmp_path / "exploration.sqlite")
     graph = ExplorationGraph(store)

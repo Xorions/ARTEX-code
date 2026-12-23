@@ -1,5 +1,7 @@
 """Action history queries for anti-loop and circuit-breaker behavior."""
 
+from uuid import uuid4
+
 from src.agents.state import ActionLog, ActionStatus, Intent
 from src.memory.storage import SQLiteStorage
 
@@ -7,25 +9,28 @@ from src.memory.storage import SQLiteStorage
 class ExplorationGraph:
     """Persist action history and query prior attempts."""
 
-    def __init__(self, storage: SQLiteStorage) -> None:
-        """Bind exploration history operations to shared storage."""
+    def __init__(self, storage: SQLiteStorage, run_id: str | None = None) -> None:
+        """Bind exploration history to storage and one isolated run identity."""
         self.storage = storage
+        self.run_id = run_id or str(uuid4())
 
     def record_intent(self, intent: Intent) -> None:
         """Persist an Intent so its target can scope history queries."""
         self.storage.save_intent(intent)
 
     def add_action(self, action_log: ActionLog) -> None:
-        """Persist an ActionLog in exploration history."""
+        """Persist an ActionLog and associate its script hash with this run."""
         self.storage.save_action_log(action_log)
+        if action_log.script_hash:
+            intent = self.storage.get_intent(action_log.intent_id)
+            target_asset_id = intent.get("target_asset_id") if intent else None
+            if isinstance(target_asset_id, str) and target_asset_id:
+                self.storage.record_run_script_hash(
+                    self.run_id, target_asset_id, action_log.script_hash, action_log.id)
 
     def has_run_script(self, target_asset_id: str, script_hash: str) -> bool:
-        """Check whether a script hash was already run against an asset."""
-        for action in self.storage.list_action_logs():
-            intent = self.storage.get_intent(action["intent_id"])
-            if intent and intent["target_asset_id"] == target_asset_id and action["script_hash"] == script_hash:
-                return True
-        return False
+        """Check whether a script hash was already recorded for this target in this run."""
+        return self.storage.has_run_script_hash(self.run_id, target_asset_id, script_hash)
 
     def recent_actions(self, intent_id: str, limit: int = 3) -> list[dict[str, object]]:
         """Return the most recent actions for an Intent, oldest first."""

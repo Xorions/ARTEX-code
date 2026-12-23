@@ -47,6 +47,10 @@ class SQLiteStorage:
             CREATE UNIQUE INDEX IF NOT EXISTS assets_identity_idx ON assets(node_type, value);
             CREATE TABLE IF NOT EXISTS asset_edges (source TEXT NOT NULL, target TEXT NOT NULL, relation TEXT NOT NULL, metadata TEXT NOT NULL, PRIMARY KEY(source, target, relation));
             CREATE TABLE IF NOT EXISTS run_metrics (run_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS run_script_hashes (
+                run_id TEXT NOT NULL, target_asset_id TEXT NOT NULL, script_hash TEXT NOT NULL,
+                action_log_id TEXT NOT NULL, PRIMARY KEY (run_id, target_asset_id, script_hash)
+            );
         """)
         self.connection.commit()
 
@@ -101,6 +105,25 @@ class SQLiteStorage:
         query += " ORDER BY rowid"
         with self._lock:
             return [self._decode(row[0]) for row in self.connection.execute(query, params)]
+
+    def record_run_script_hash(self, run_id: str, target_asset_id: str, script_hash: str,
+                               action_log_id: str) -> None:
+        """Associate an executed or rejected script with its active run only."""
+        with self._lock:
+            self.connection.execute(
+                "INSERT OR IGNORE INTO run_script_hashes VALUES (?, ?, ?, ?)",
+                (run_id, target_asset_id, script_hash, action_log_id),
+            )
+            self.connection.commit()
+
+    def has_run_script_hash(self, run_id: str, target_asset_id: str, script_hash: str) -> bool:
+        """Check script identity within one run without considering older runs."""
+        with self._lock:
+            row = self.connection.execute(
+                "SELECT 1 FROM run_script_hashes WHERE run_id=? AND target_asset_id=? AND script_hash=? LIMIT 1",
+                (run_id, target_asset_id, script_hash),
+            ).fetchone()
+            return row is not None
 
     def save_finding(self, finding: Finding) -> None:
         """Insert or replace a Finding."""
