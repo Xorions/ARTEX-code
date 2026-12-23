@@ -659,7 +659,7 @@ def test_worker_honors_additional_denials_in_intent_scope_snapshot(scope: dict, 
     assert not sandbox.calls
 
 
-def test_worker_skips_identical_script_hash(scope: dict, memory) -> None:
+def test_worker_skips_identical_script_hash(scope: dict, memory, caplog: pytest.LogCaptureFixture) -> None:
     _, assets, exploration, asset_id = memory
     previous_intent = Intent(target_asset_id=asset_id)
     exploration.record_intent(previous_intent)
@@ -669,9 +669,23 @@ def test_worker_skips_identical_script_hash(scope: dict, memory) -> None:
     intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
     llm = FakeLLM("print('same')")
     sandbox = FakeSandbox()
-    result = Worker(llm, assets, exploration, sandbox, scope).run(intent)
+    with caplog.at_level(logging.WARNING, logger="src.agents.worker"):
+        result = Worker(llm, assets, exploration, sandbox, scope).run(intent)
     assert result.intent.status is IntentStatus.SKIPPED
     assert not sandbox.calls
+    assert f"Intent {intent.id}" in caplog.text
+    assert f"target {asset_id}" in caplog.text
+    assert previous_log.script_hash in caplog.text
+
+
+def test_worker_logs_script_generation_exception(scope: dict, memory, caplog: pytest.LogCaptureFixture) -> None:
+    _, assets, exploration, asset_id = memory
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    llm = FakeLLM(RuntimeError("provider unavailable"))
+    with caplog.at_level(logging.WARNING, logger="src.agents.worker"):
+        result = Worker(llm, assets, exploration, FakeSandbox(), scope).run(intent)
+    assert result.intent.status is IntentStatus.FAILED
+    assert "RuntimeError: provider unavailable" in caplog.text
 
 
 def test_shared_memory_accepts_parallel_worker_action_logs(memory) -> None:

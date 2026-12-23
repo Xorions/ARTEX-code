@@ -314,6 +314,20 @@ def test_run_outcome_uses_current_run_actions(tmp_path: Path, statuses, fatal: b
     assert len(calls) == 1
 
 
+def test_run_with_only_skipped_intents_returns_failure(tmp_path: Path) -> None:
+    scope_path = _write_valid_scope(tmp_path)
+    result = WorkerResult(intent=Intent(target_asset_id="test", status=IntentStatus.SKIPPED))
+
+    class Workflow:
+        def invoke(self, state):
+            return {"intents": [], "worker_results": [result]}
+
+    code = run_application(_settings(scope_path, tmp_path / "memory.sqlite"),
+                           llm_factory=lambda *_: object(), sandbox_factory=lambda **_: object(),
+                           workflow_builder=lambda *_: Workflow())
+    assert code == 1
+
+
 def test_settings_load_dotenv_and_enforce_safe_bounds(tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
     env_file.write_text("OPENAI_API_KEY=file-secret\nMAX_RETRIES=2\nMAX_OUTPUT_CHARS=1500\n", encoding="utf-8")

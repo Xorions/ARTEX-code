@@ -151,6 +151,8 @@ class Worker:
             try:
                 script = self._generate_script(intent, retry_context)
             except Exception as exc:
+                LOGGER.warning("Worker script generation failed for Intent %s: %s: %s",
+                               intent.id, type(exc).__name__, exc)
                 intent.status = IntentStatus.FAILED
                 result.reason = f"Worker model failed to produce a script: {type(exc).__name__}"
                 self._save_intent(intent)
@@ -158,6 +160,8 @@ class Worker:
             normalized_script = "".join(script.split())
             script_hash = hashlib.sha256(normalized_script.encode("utf-8")).hexdigest()
             if self.exploration_graph.has_run_script(intent.target_asset_id, script_hash):
+                LOGGER.warning("Worker skipped duplicate script for Intent %s target %s script_hash=%s",
+                               intent.id, intent.target_asset_id, script_hash)
                 intent.status = IntentStatus.SKIPPED
                 result.reason = "Identical script was already run for this target asset"
                 self._save_intent(intent)

@@ -299,6 +299,7 @@ def _run_application(
         successful_actions = 0
         unsuccessful_actions = 0
         failed_intents = 0
+        skipped_intents = 0
         for cycle in range(1, iteration_limit + 1):
             if stop_event is not None and stop_event.is_set():
                 LOGGER.info("Stop requested before cycle %d", cycle)
@@ -318,6 +319,8 @@ def _run_application(
                         unsuccessful_actions += 1
                 if result.intent.status in {IntentStatus.FAILED, IntentStatus.BLOCKED}:
                     failed_intents += 1
+                elif result.intent.status is IntentStatus.SKIPPED:
+                    skipped_intents += 1
             if fatal_event.is_set() or any(result.fatal_error for result in results):
                 fatal_event.set()
                 LOGGER.error("Run stopped by circuit breaker: RuntimeError:sandbox.network_state")
@@ -327,9 +330,10 @@ def _run_application(
                 break
         if fatal_event.is_set():
             return 1
-        if successful_actions == 0 and (unsuccessful_actions or failed_intents):
-            LOGGER.error("Run failed: no successful actions (%d unsuccessful actions, %d failed intents)",
-                         unsuccessful_actions, failed_intents)
+        if successful_actions == 0 and (unsuccessful_actions or failed_intents or skipped_intents):
+            LOGGER.error(
+                "Run failed: no successful actions (%d unsuccessful actions, %d failed intents, %d skipped intents)",
+                unsuccessful_actions, failed_intents, skipped_intents)
             return 1
         return 0
     except Exception:
