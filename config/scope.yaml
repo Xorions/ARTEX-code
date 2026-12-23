@@ -1,27 +1,26 @@
-# TEMPLATE ONLY: replace administrative values and targets after authorization.
 version: 1
 
 engagement:
-  name: "replace-with-engagement-name"
-  authorized_by: "replace-with-authorizing-party"
-  authorization_ref: "path/to/authorization-document.pdf"
+  name: "local-lab-juiceshop"
+  authorized_by: "Lab Administrator"
+  authorization_ref: "docs/lab-authorization.pdf"
   start_date: "2026-12-16"
   end_date: "2026-12-30"
 
 targets:
   allowed:
     - type: domain
-      value: "target.example.invalid"
+      value: "juice-shop"
+    - type: ip
+      value: "172.20.0.2"
   denied: []
 
 actions:
   allowed: [recon, scan, fuzz, enum, exploit_check]
   denied: [exploit_execute, dos, data_exfiltration, credential_bruteforce_live]
 
-# Read-only methods enabled by default. Add state-changing methods only when
-# they are explicitly authorized for this engagement.
 http_policy:
-  allowed_methods: [GET, HEAD, OPTIONS]
+  allowed_methods: [GET, HEAD, OPTIONS, POST]
   follow_redirects: true
   max_redirects: 3
 
@@ -30,13 +29,11 @@ rate_limits:
   max_concurrent_connections: 10
 
 sandbox_network:
-  mode: none
+  mode: internal_lab
+  lab_network_name: artex-lab
+  lab_target_services: [juice-shop]
   egress_allowlist: []
   deny_host_network: true
-  # Explicit local-lab opt-in example (also configure targets.allowed):
-  # mode: internal_lab
-  # lab_network_name: artex-lab
-  # lab_target_services: [juice-shop]
 
 escalation:
   on_circuit_breaker_trip: pause_and_notify

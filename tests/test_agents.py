@@ -152,6 +152,10 @@ def test_planner_worker_normal_flow_and_dynamic_sdk_catalog(
     assert "Do not import `utils` or reference `utils.*`" in worker_prompt
     assert "Define any small helper functions inline" in worker_prompt
     assert "Import only `json` from the Python standard library" in worker_prompt
+    assert "Every script runs in a fresh Python process with no preloaded names" in worker_prompt
+    assert "include `import json`" in worker_prompt
+    assert "Import `port_scan` from" in worker_prompt
+    assert "it is not in" in worker_prompt and "tools_sdk.artex_sdk" in worker_prompt
     assert storage.get_action_log(result.actions[0].id) is not None
 
 

@@ -29,6 +29,12 @@ Rules:
   result that the tools did not return.
 
 Import SDK functions from the installed top-level package before calling them.
+Every script runs in a fresh Python process with no preloaded names: explicitly
+import every module and SDK symbol your script uses. If the script calls
+`json.dumps`, include `import json`. Import `port_scan` from
+`tools_sdk.recon` (or import `recon` from `tools_sdk`); it is not in
+`tools_sdk.artex_sdk`. A tool name in the catalog does not create a Python
+variable or import automatically.
 The catalog names such as `recon.dns_lookup` identify a module and function;
 they are not Python variables that can be called by themselves. For example,
 write:
