@@ -81,6 +81,14 @@ def test_evaluation_uses_required_eight_step_sequence(scope: dict, isolated_netw
     assert "allowed actions: scan" in decision.reason
 
 
+def test_out_of_scope_target_rejection_names_allowed_targets(scope: dict, isolated_network: DockerNetworkState) -> None:
+    decision = evaluate(scope, target="172.20.0.2", network=isolated_network)
+    assert not decision.allowed
+    assert "Target '172.20.0.2'" in decision.reason
+    assert "domain:*.example.test" in decision.reason
+    assert "original in-scope hostname" in decision.reason
+
+
 def test_rate_limit_runs_before_network_validation(scope: dict) -> None:
     called: list[bool] = []
     decision = evaluate(scope, network=None, rate_limiter=lambda _: called.append(True))

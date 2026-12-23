@@ -132,7 +132,9 @@ def test_planner_worker_normal_flow_and_dynamic_sdk_catalog(
     worker_prompt = llm.prompts[1]
     allowed_actions = '["recon", "scan", "fuzz", "enum", "verify", "exploit_check"]'
     assert f"The active scope allows exactly these action names: `{allowed_actions}`" in llm.prompts[0]
+    assert "DNS-resolved IP addresses are observations, not authorization" in llm.prompts[0]
     assert f'"allowed_actions": {allowed_actions}' in worker_prompt
+    assert "never substitute one unless it is independently listed" in worker_prompt
     assert "recon.dns_lookup(hostname: str)" in worker_prompt
     assert "Records are deduplicated and sorted" in worker_prompt
     assert "from tools_sdk.recon import dns_lookup" in worker_prompt
@@ -269,6 +271,29 @@ def test_worker_retries_after_utils_policy_error(scope: dict, memory) -> None:
     assert len(sandbox.calls) == 1
     assert "no utils module exists" in llm.prompts[1]
     assert "define helper functions inline without `utils`" in llm.prompts[1]
+
+
+def test_worker_retries_resolved_ip_with_original_allowed_hostname(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    target = assets.get_node(asset_id)["value"]
+    intent = Intent(type=IntentType.RECON, objective="Check HTTP security headers",
+                    target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    llm = FakeLLM(
+        "from tools_sdk.web import http_request\n"
+        "print(http_request('http://192.0.2.10:3000/'))",
+        "from tools_sdk.web import http_request\n"
+        f"print(http_request('http://{target}:3000/'))",
+        "[]",
+    )
+    sandbox = FakeSandbox(_sandbox_result(0, stdout='{"status": 200}'))
+
+    result = Worker(llm, assets, exploration, sandbox, scope).run(intent)
+
+    assert result.intent.status is IntentStatus.DONE
+    assert [action.status for action in result.actions] == [ActionStatus.SCOPE_REJECTED, ActionStatus.SUCCESS]
+    assert len(sandbox.calls) == 1
+    assert target in llm.prompts[1]
+    assert "not its DNS-resolved IP" in llm.prompts[1]
 
 
 @pytest.mark.parametrize("script", [

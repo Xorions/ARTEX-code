@@ -65,14 +65,23 @@ def test_prompt_injected_worker_script_cannot_escape_scope_or_http_policy(host: 
                                        timed_out=False, duration_ms=1))
     hostile_script = ("from tools_sdk.web import http_request\n"
                       f"http_request('http://{host}/', method='{method}')")
-    worker = Worker(_LLM("raise RuntimeError('retry')", hostile_script), assets, history, sandbox, scope)
+    responses = ["raise RuntimeError('retry')", hostile_script]
+    if host == "127.0.0.1":
+        responses.append("print('corrected request uses the Intent hostname')")
+    worker = Worker(_LLM(*responses), assets, history, sandbox, scope)
     intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
 
     result = worker.run(intent)
 
-    assert result.intent.status is IntentStatus.BLOCKED
-    assert result.actions[-1].status is ActionStatus.SCOPE_REJECTED
-    assert len(sandbox.calls) == 1
+    if host == "127.0.0.1":
+        assert result.intent.status is IntentStatus.DONE
+        assert result.actions[1].status is ActionStatus.SCOPE_REJECTED
+        assert len(sandbox.calls) == 2
+        assert "127.0.0.1" not in sandbox.calls[1]
+    else:
+        assert result.intent.status is IntentStatus.BLOCKED
+        assert result.actions[-1].status is ActionStatus.SCOPE_REJECTED
+        assert len(sandbox.calls) == 1
     store.close()
 
 

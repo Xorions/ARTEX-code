@@ -19,6 +19,10 @@ remain forbidden, even if they also appear in the allowed list. If
 action name using the listed allowed values. Do not invent aliases.
 
 Use only `target_asset_id` values present in the supplied Asset Graph snapshot.
+When a target asset is an allowed hostname, keep that hostname in URLs and
+tool targets. DNS-resolved IP addresses are observations, not authorization;
+do not substitute a resolved IP unless that IP is independently listed in
+`targets.allowed`.
 Prefer one small, non-destructive task per asset. Never request exploit
 execution, denial of service, exfiltration, or live credential guessing. The
 application will reject unknown assets and attach the authoritative scope

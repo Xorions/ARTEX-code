@@ -2,6 +2,7 @@
 
 import hashlib
 import ast
+import ipaddress
 import importlib
 import inspect
 import json
@@ -154,8 +155,11 @@ class Worker:
                                 attempt_number=attempt)
                 self._record_action(result, log)
                 LOGGER.warning("Worker rejected generated script for Intent %s: %s", intent.id, exc)
-                retryable_helper_error = "no utils module exists" in str(exc)
-                if attempt >= last_attempt or not retryable_helper_error:
+                retryable_correction = (
+                    "no utils module exists" in str(exc)
+                    or "Use original in-scope hostname" in str(exc)
+                )
+                if attempt >= last_attempt or not retryable_correction:
                     intent.status = IntentStatus.BLOCKED
                     result.reason = str(exc)
                     self._save_intent(intent)
@@ -395,9 +399,37 @@ class Worker:
                     targets = intent.constraints.get("targets", {})
                     if hostname and (
                         any(_target_matches(hostname, rule) for rule in targets.get("denied", []))
-                        or not any(_target_matches(hostname, rule) for rule in targets.get("allowed", []))
                     ):
-                        raise ValueError("Generated HTTP target is denied or outside Intent scope")
+                        raise ValueError(
+                            f"Generated HTTP target {hostname!r} matches targets.denied and is forbidden"
+                        )
+                    if hostname and not any(
+                        _target_matches(hostname, rule) for rule in targets.get("allowed", [])
+                    ):
+                        allowed = targets.get("allowed", [])
+                        original_node = self.asset_graph.get_node(intent.target_asset_id) or {}
+                        original_target = str(original_node.get("value", ""))
+                        try:
+                            is_ip_literal = ipaddress.ip_address(hostname) is not None
+                        except ValueError:
+                            is_ip_literal = False
+                        original_is_allowed = any(
+                            _target_matches(original_target, rule) for rule in allowed
+                        )
+                        if is_ip_literal and original_is_allowed:
+                            raise ValueError(
+                                f"Generated HTTP target {hostname!r} is outside targets.allowed. "
+                                f"Use original in-scope hostname {original_target!r} from the Intent target, "
+                                "not its DNS-resolved IP."
+                            )
+                        allowed_text = ", ".join(
+                            f"{rule.get('type')}:{rule.get('value')}" for rule in allowed
+                            if isinstance(rule, dict)
+                        ) or "(none)"
+                        raise ValueError(
+                            f"Generated HTTP target {hostname!r} is outside targets.allowed "
+                            f"({allowed_text})"
+                        )
 
     @staticmethod
     def _call_name(function: ast.expr) -> str:

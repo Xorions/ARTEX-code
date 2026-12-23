@@ -313,7 +313,16 @@ def evaluate_intent(
     if any(_target_matches(target, rule) for rule in denied_rules):
         return GuardrailDecision(False, 2, "Target matches targets.denied", ActionStatus.SCOPE_REJECTED)
     if not any(_target_matches(target, rule) for rule in scope["targets"]["allowed"]):
-        return GuardrailDecision(False, 3, "Target does not match targets.allowed", ActionStatus.SCOPE_REJECTED)
+        allowed_text = ", ".join(
+            f"{rule.get('type')}:{rule.get('value')}" for rule in scope["targets"]["allowed"]
+            if isinstance(rule, dict)
+        ) or "(none)"
+        return GuardrailDecision(
+            False, 3,
+            f"Target {target!r} does not match targets.allowed ({allowed_text}); "
+            "use the original in-scope hostname when a resolved IP is not explicitly allowed",
+            ActionStatus.SCOPE_REJECTED,
+        )
     action = intent.type.value
     allowed_actions = scope["actions"]["allowed"]
     allowed_text = ", ".join(str(value) for value in allowed_actions) or "(none)"
