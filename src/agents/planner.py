@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from src.agents.exploration_state import AlreadyExplored, VECTORS
 from src.agents.state import FindingSeverity, Intent, IntentType
 from src.agents.surface_context import build_known_surface_context
 from src.harness.guardrails import scope_constraints_snapshot
@@ -22,7 +23,8 @@ class Planner:
     def __init__(self, llm: Any, asset_graph: AssetGraph, exploration_graph: ExplorationGraph,
                  scope: dict[str, Any], prompt_path: str | Path | None = None,
                  initial_objective: str | None = None, target_url: str | None = None,
-                 metrics: RunMetrics | None = None) -> None:
+                 metrics: RunMetrics | None = None,
+                 already_explored: AlreadyExplored | None = None) -> None:
         """Bind the LLM, memory graphs, active scope, and optional prompt file."""
         self.llm = llm
         self.asset_graph = asset_graph
@@ -32,6 +34,7 @@ class Planner:
         self.target_url = target_url
         self.metrics = metrics
         self.prompt_path = Path(prompt_path) if prompt_path else Path(__file__).parents[1] / "prompts" / "planner_prompt.md"
+        self.already_explored = already_explored
 
     def plan(self) -> list[Intent]:
         """Ask the model for tasks and enforce existing-asset/VERIFY invariants."""
@@ -51,13 +54,9 @@ class Planner:
             if action.get("status") == "scope_rejected"
             and "actions.allowed" in str(action.get("stderr_truncated", ""))
         ][-5:]
-        recent_completed_or_skipped_intents = [
-            {"type": item.get("type"), "target_asset_id": item.get("target_asset_id"),
-             "objective": str(item.get("objective", ""))[:160], "status": item.get("status")}
-            for item in self.exploration_graph.storage.list_intents()
-            if item.get("status") in {"done", "skipped"}
-        ][-12:]
         known_surface = build_known_surface_context(self.asset_graph.storage, self.asset_graph, self.scope)
+        primary_target_id = self._primary_target_asset_id(snapshot)
+        exploration_summary = self._build_exploration_summary(primary_target_id)
         request = {
             "asset_graph": snapshot,
             "exploration_graph": self.exploration_graph.summary(),
@@ -66,7 +65,7 @@ class Planner:
                       "actions": {"allowed": allowed_actions, "denied": denied_actions},
                       "http_policy": self.scope.get("http_policy", {})},
             "recent_scope_rejections": recent_scope_rejections,
-            "recent_completed_or_skipped_intents": recent_completed_or_skipped_intents,
+            "exploration_summary": exploration_summary,
         }
         if self.initial_objective:
             request["initial_objective"] = self.initial_objective
@@ -133,6 +132,17 @@ class Planner:
             intents.append(Intent(type=IntentType.VERIFY, objective=objective,
                                   target_asset_id=asset_id, priority=1,
                                   created_by="planner", constraints=constraints.copy()))
+        if self.already_explored is not None:
+            deduped: list[Intent] = []
+            dropped = 0
+            for intent in intents:
+                if self.already_explored.is_duplicate_intent(intent, self.asset_graph):
+                    dropped += 1
+                    continue
+                deduped.append(intent)
+            intents = deduped
+            if dropped:
+                LOGGER.info("Planner dropped %d duplicate Intent(s) at pre-flight", dropped)
         for intent in intents:
             self.exploration_graph.record_intent(intent)
         LOGGER.info("Planner produced %d validated Intent(s)", len(intents))
@@ -180,3 +190,27 @@ class Planner:
         stripped = content.strip()
         match = re.search(r"```(?:json)?\s*(.*?)```", stripped, flags=re.IGNORECASE | re.DOTALL)
         return json.loads(match.group(1) if match else stripped)
+
+    def _primary_target_asset_id(self, snapshot: dict[str, Any]) -> str | None:
+        """Return the asset id of the primary target for the compact summary.
+
+        Prefers the explicitly requested ``target_url`` when it matches a node,
+        otherwise returns the first asset node (typically the seed target).
+        """
+        nodes = snapshot.get("nodes", []) if isinstance(snapshot, dict) else []
+        if self.target_url:
+            for node in nodes:
+                if str(node.get("value", "")).rstrip(".").casefold() == self.target_url.rstrip(".").casefold():
+                    return str(node.get("id", ""))
+        if nodes:
+            return str(nodes[0].get("id", ""))
+        return None
+
+    def _build_exploration_summary(self, target_asset_id: str | None) -> dict[str, Any]:
+        """Build the compact JSON summary that replaces raw log dumps in Planner context."""
+        if self.already_explored is None or target_asset_id is None:
+            return {"target": "", "open_ports": [], "probed_paths": [],
+                    "exhausted_vectors": [], "remaining_vectors": list(VECTORS),
+                    "findings_so_far": []}
+        return self.already_explored.compact_summary(
+            target_asset_id, self.asset_graph, self.exploration_graph.storage)

@@ -13,6 +13,8 @@ services:
       HOST_TOOLS_SDK_PATH: ${HOST_TOOLS_SDK_PATH:-}
       ARTEX_DOCKER_IN_DOCKER: "1"
     command: ["python", "-m", "src.main"]
+    networks:
+      - artex-lab
     volumes:
       - ./config/scope.yaml:/app/config/scope.yaml:ro
       - ./docs:/app/docs:ro

@@ -29,8 +29,9 @@ application will reject unknown assets and attach the authoritative scope
 snapshot itself. A CRITICAL finding with confidence `unconfirmed` must be
 verified; the application independently enforces that requirement.
 
-Avoid repeating the same type, target, and objective combinations listed in
-`recent_completed_or_skipped_intents`. Propose a different useful task only
+Avoid repeating the same type, target, and objective combinations covered by
+`exploration_summary` (`open_ports`, `probed_paths`, `findings_so_far`, and
+`exhausted_vectors`). Propose a different useful task only
 when it advances the assessment; do not vary wording alone to repeat completed
 work.
 

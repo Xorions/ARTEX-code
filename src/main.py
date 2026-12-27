@@ -18,6 +18,7 @@ from src.agents.graph_workflow import build_workflow
 from src.agents.planner import Planner
 from src.agents.state import ActionStatus, IntentStatus
 from src.agents.worker import Worker
+from src.agents.exploration_state import AlreadyExplored
 from src.harness.guardrails import ScopeConfigurationError, _target_matches, load_scope
 from src.harness.sandbox_manager import SandboxManager
 from src.memory.asset_graph import AssetGraph
@@ -284,8 +285,10 @@ def _run_application(
                                  host_tools_sdk_path=settings.host_tools_sdk_path)
         planner_llm = llm_factory(settings, "planner")
         worker_llm = llm_factory(settings, "worker")
+        already_explored = AlreadyExplored()
         planner = Planner(planner_llm, asset_graph, exploration_graph, scope,
-                          initial_objective=task, target_url=target_url, metrics=metrics)
+                          initial_objective=task, target_url=target_url, metrics=metrics,
+                          already_explored=already_explored)
         fatal_event = threading.Event()
 
         def worker_factory(_: Any) -> Worker:
@@ -312,22 +315,49 @@ def _run_application(
                 metrics.end_cycle()
             intents = state.get("intents", [])
             results = state.get("worker_results", [])
+            cycle_targets: list[str] = []
             for result in results:
+                intent = result.intent
+                cycle_targets.append(intent.target_asset_id)
+                # Record final outcome so the Planner can pre-flight deduplicate
+                # against already-succeeded or duplicate-skipped Intents next cycle.
+                if already_explored is not None:
+                    already_explored.record_intent(intent, asset_graph, status=intent.status.value)
                 for action in result.actions:
                     if action.status == ActionStatus.SUCCESS:
                         successful_actions += 1
+                        if already_explored is not None:
+                            already_explored.record_successful_action(action, intent, asset_graph)
                     else:
                         unsuccessful_actions += 1
-                if result.intent.status in {IntentStatus.FAILED, IntentStatus.BLOCKED}:
+                if intent.status in {IntentStatus.FAILED, IntentStatus.BLOCKED}:
                     failed_intents += 1
-                elif result.intent.status is IntentStatus.SKIPPED:
+                elif intent.status is IntentStatus.SKIPPED:
                     skipped_intents += 1
+                    # Track duplicate-script skips per vector for exhaustion.
+                    if already_explored is not None:
+                        reason = result.reason or ""
+                        if "already run" in reason or "duplicate script" in reason.casefold():
+                            vector = AlreadyExplored.categorize_vector(intent)
+                            newly_exhausted = already_explored.note_vector_skip(
+                                intent.target_asset_id, vector)
+                            if newly_exhausted:
+                                LOGGER.warning("Vector %s exhausted for target %s "
+                                               "(duplicate-script skips)", vector,
+                                               intent.target_asset_id)
             all_intents_skipped = bool(results) and all(
                 result.intent.status is IntentStatus.SKIPPED for result in results)
             consecutive_skipped_cycles = consecutive_skipped_cycles + 1 if all_intents_skipped else 0
             if fatal_event.is_set() or any(result.fatal_error for result in results):
                 fatal_event.set()
                 LOGGER.error("Run stopped by circuit breaker: RuntimeError:sandbox.network_state")
+                break
+            # Clean finish when every vector is exhausted for the active target(s)
+            # (nothing left to explore) vs. pivoting to remaining vectors.
+            active_targets = list(dict.fromkeys(seed_ids + cycle_targets))
+            if (already_explored is not None
+                    and already_explored.all_vectors_exhausted(active_targets)):
+                LOGGER.info("Clean finish: all vectors exhausted for active target(s)")
                 break
             if consecutive_skipped_cycles >= 2:
                 LOGGER.warning("Stopping after %d consecutive cycles with only duplicate-script skips",

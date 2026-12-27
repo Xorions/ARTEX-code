@@ -223,11 +223,14 @@ def test_planner_includes_recent_done_and_skipped_intents(scope: dict, memory) -
 
     request_text = llm.prompts[0].split("Current state (JSON):\n", 1)[1]
     request = json.loads(request_text)
-    recent = request["recent_completed_or_skipped_intents"]
-    assert [item["status"] for item in recent] == ["done", "skipped"]
-    assert recent[0]["objective"] == "completed objective"
-    assert len(recent[1]["objective"]) == 160
-    assert all(set(item) == {"type", "target_asset_id", "objective", "status"} for item in recent)
+    summary = request["exploration_summary"]
+    assert set(summary) == {"target", "open_ports", "probed_paths", "exhausted_vectors",
+                            "remaining_vectors", "findings_so_far"}
+    assert summary["remaining_vectors"] == ["port_scan", "dir_enum", "header_check", "endpoint_probe"]
+    assert summary["open_ports"] == []
+    assert summary["probed_paths"] == []
+    assert summary["exhausted_vectors"] == []
+    assert summary["findings_so_far"] == []
     assert "Avoid repeating the same type, target, and objective combinations" in llm.prompts[0]
 
 
