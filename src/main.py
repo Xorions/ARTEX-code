@@ -334,17 +334,21 @@ def _run_application(
                     failed_intents += 1
                 elif intent.status is IntentStatus.SKIPPED:
                     skipped_intents += 1
-                    # Track duplicate-script skips per vector for exhaustion.
-                    if already_explored is not None:
-                        reason = result.reason or ""
-                        if "already run" in reason or "duplicate script" in reason.casefold():
-                            vector = AlreadyExplored.categorize_vector(intent)
-                            newly_exhausted = already_explored.note_vector_skip(
-                                intent.target_asset_id, vector)
-                            if newly_exhausted:
-                                LOGGER.warning("Vector %s exhausted for target %s "
-                                               "(duplicate-script skips)", vector,
-                                               intent.target_asset_id)
+                # Track consecutive duplicate-script skips per vector for exhaustion;
+                # any other outcome resets that vector's skip streak.
+                if already_explored is not None:
+                    reason = (result.reason or "").casefold()
+                    vector = AlreadyExplored.categorize_vector(intent)
+                    if intent.status is IntentStatus.SKIPPED and (
+                            "already run" in reason or "duplicate script" in reason):
+                        newly_exhausted = already_explored.note_vector_skip(
+                            intent.target_asset_id, vector)
+                        if newly_exhausted:
+                            LOGGER.warning("Vector %s exhausted for target %s "
+                                           "(duplicate-script skips)", vector,
+                                           intent.target_asset_id)
+                    else:
+                        already_explored.note_vector_progress(intent.target_asset_id, vector)
             all_intents_skipped = bool(results) and all(
                 result.intent.status is IntentStatus.SKIPPED for result in results)
             consecutive_skipped_cycles = consecutive_skipped_cycles + 1 if all_intents_skipped else 0

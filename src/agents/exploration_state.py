@@ -15,6 +15,7 @@ from __future__ import annotations
 import difflib
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 from src.agents.state import Intent
 from src.memory.asset_graph import AssetGraph
@@ -57,6 +58,14 @@ def _extract_path_port(objective: str) -> tuple[str | None, int | None]:
         if port_match:
             port = int(port_match.group(1))
     return path, port
+
+
+def _url_port(url: str) -> int | None:
+    """Best-effort extraction of an explicit TCP port from a URL."""
+    try:
+        return urlparse(url).port
+    except ValueError:
+        return None
 
 
 def _structured_output(output: Any) -> dict[str, Any] | None:
@@ -195,7 +204,7 @@ class AlreadyExplored:
             if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
                 url = output.get("url")
                 if isinstance(url, str):
-                    self.probed_endpoints.add((method, url, None))
+                    self.probed_endpoints.add((method, url, _url_port(url)))
             # batch_probe returns a list; handled via stdout shape below
             results = output.get("results")
             if isinstance(results, list):
@@ -207,7 +216,7 @@ class AlreadyExplored:
                     item_url = item.get("url")
                     if isinstance(item_status, int) and not isinstance(item_status, bool) \
                             and 100 <= item_status <= 599 and isinstance(item_url, str):
-                        self.probed_endpoints.add((item_method, item_url, None))
+                        self.probed_endpoints.add((item_method, item_url, _url_port(item_url)))
 
     # ------------------------------------------------------------------ #
     # Vector exhaustion
@@ -240,6 +249,14 @@ class AlreadyExplored:
             self.exhausted_vectors.add(key)
             return True
         return False
+
+    def note_vector_progress(self, target_asset_id: str, vector: str) -> None:
+        """Reset the consecutive duplicate-skip streak for a vector on progress.
+
+        An exhausted vector stays exhausted for the session; only the streak of
+        consecutive duplicate-script skips is cleared.
+        """
+        self.vector_skip_counts.pop((target_asset_id, vector), None)
 
     def remaining_vectors(self, target_asset_id: str) -> list[str]:
         """Return vectors not yet exhausted for a target, in priority order."""

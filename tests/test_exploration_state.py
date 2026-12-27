@@ -51,7 +51,7 @@ def test_records_probed_endpoints_from_successful_http_action() -> None:
     intent = Intent(type=IntentType.ENUM, objective="Probe /rest/health",
                     target_asset_id=asset_id)
     state.record_successful_action(_http_action(), intent, assets)
-    assert ("GET", "http://api.example.test:3000/rest/health", None) in state.probed_endpoints
+    assert ("GET", "http://api.example.test:3000/rest/health", 3000) in state.probed_endpoints
 
 
 def test_exact_fingerprint_duplicate_is_dropped() -> None:
@@ -107,6 +107,20 @@ def test_vector_exhaustion_after_two_skips() -> None:
     assert state.note_vector_skip(asset_id, "port_scan") is True
     assert state.is_vector_exhausted(asset_id, "port_scan") is True
     assert state.remaining_vectors(asset_id) == ["dir_enum", "header_check", "endpoint_probe"]
+
+
+def test_consecutive_vector_skip_streak_resets_on_progress() -> None:
+    assets, asset_id, _ = _assets()
+    state = AlreadyExplored()
+    state.note_vector_skip(asset_id, "port_scan")
+    state.note_vector_progress(asset_id, "port_scan")
+    state.note_vector_skip(asset_id, "port_scan")
+    assert state.is_vector_exhausted(asset_id, "port_scan") is False
+    assert state.note_vector_skip(asset_id, "port_scan") is True
+    assert state.is_vector_exhausted(asset_id, "port_scan") is True
+    # Exhaustion is terminal for the session even if later progress is observed.
+    state.note_vector_progress(asset_id, "port_scan")
+    assert state.is_vector_exhausted(asset_id, "port_scan") is True
 
 
 def test_all_vectors_exhausted_clean_finish() -> None:

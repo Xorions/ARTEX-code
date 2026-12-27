@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.agents.exploration_state import AlreadyExplored
 from src.agents.graph_workflow import build_workflow
 from src.agents.planner import Planner
 from src.agents.state import (
@@ -232,6 +233,22 @@ def test_planner_includes_recent_done_and_skipped_intents(scope: dict, memory) -
     assert summary["exhausted_vectors"] == []
     assert summary["findings_so_far"] == []
     assert "Avoid repeating the same type, target, and objective combinations" in llm.prompts[0]
+
+
+def test_planner_drops_intents_for_exhausted_vectors(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    already_explored = AlreadyExplored()
+    for _ in range(2):
+        already_explored.note_vector_skip(asset_id, "port_scan")
+    llm = FakeLLM(json.dumps({"intents": [
+        {"type": "scan", "objective": "Scan ports on host", "target_asset_id": asset_id},
+        {"type": "enum", "objective": "Enumerate directories on host", "target_asset_id": asset_id},
+    ]}))
+
+    intents = Planner(llm, assets, exploration, scope,
+                      already_explored=already_explored).plan()
+
+    assert [intent.type for intent in intents] == [IntentType.ENUM]
 
 
 def test_planner_does_not_dispatch_forced_verify_outside_scope(scope: dict, memory, caplog) -> None:

@@ -136,13 +136,17 @@ class Planner:
             deduped: list[Intent] = []
             dropped = 0
             for intent in intents:
+                vector = AlreadyExplored.categorize_vector(intent)
+                if self.already_explored.is_vector_exhausted(intent.target_asset_id, vector):
+                    dropped += 1
+                    continue
                 if self.already_explored.is_duplicate_intent(intent, self.asset_graph):
                     dropped += 1
                     continue
                 deduped.append(intent)
             intents = deduped
             if dropped:
-                LOGGER.info("Planner dropped %d duplicate Intent(s) at pre-flight", dropped)
+                LOGGER.info("Planner dropped %d duplicate or exhausted-vector Intent(s) at pre-flight", dropped)
         for intent in intents:
             self.exploration_graph.record_intent(intent)
         LOGGER.info("Planner produced %d validated Intent(s)", len(intents))
