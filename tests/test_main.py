@@ -57,6 +57,86 @@ def test_openai_base_url_from_dotenv_reaches_model(monkeypatch: pytest.MonkeyPat
     assert Settings.from_env(env_file, environ={"OPENAI_BASE_URL": "https://override.example.test/v1"}).openai_base_url == "https://override.example.test/v1"
 
 
+def test_role_specific_llm_settings_override_global_and_fall_back() -> None:
+    global_only = Settings.from_env(env_file=None, environ={
+        "LLM_PROVIDER": "openai", "LLM_MODEL": "global-model",
+        "OPENAI_API_KEY": "global-key", "OPENAI_BASE_URL": "https://global.example.test/v1",
+    })
+    assert global_only.model_config("planner") == ("openai", "global-model", "global-key")
+    assert global_only.model_config("worker") == ("openai", "global-model", "global-key")
+    assert global_only.base_url_for("planner") == "https://global.example.test/v1"
+    assert global_only.base_url_for("worker") == "https://global.example.test/v1"
+
+    hybrid = Settings.from_env(env_file=None, environ={
+        "LLM_PROVIDER": "openai", "LLM_MODEL": "qwen2.5-coder:7b",
+        "OPENAI_API_KEY": "global-key", "OPENAI_BASE_URL": "http://localhost:11434/v1",
+        "PLANNER_PROVIDER": "openai", "PLANNER_MODEL": "planner-model",
+        "PLANNER_BASE_URL": "https://planner.example.test/v1", "PLANNER_API_KEY": "planner-key",
+        "WORKER_MODEL": "qwen2.5-coder:7b",
+    })
+    assert hybrid.model_config("planner") == ("openai", "planner-model", "planner-key")
+    assert hybrid.base_url_for("planner") == "https://planner.example.test/v1"
+    assert hybrid.model_config("worker") == ("openai", "qwen2.5-coder:7b", "global-key")
+    assert hybrid.base_url_for("worker") == "http://localhost:11434/v1"
+    assert "planner-key" not in repr(hybrid)
+
+    role_keys_only = Settings.from_env(env_file=None, environ={
+        "PLANNER_MODEL": "planner-model", "PLANNER_BASE_URL": "https://planner.example.test/v1",
+        "PLANNER_API_KEY": "planner-key",
+        "WORKER_MODEL": "worker-model", "WORKER_BASE_URL": "http://worker.example.test/v1",
+        "WORKER_API_KEY": "worker-key",
+    })
+    assert role_keys_only.model_config("planner") == ("openai", "planner-model", "planner-key")
+    assert role_keys_only.model_config("worker") == ("openai", "worker-model", "worker-key")
+    assert role_keys_only.base_url_for("worker") == "http://worker.example.test/v1"
+
+    mixed_providers = Settings.from_env(env_file=None, environ={
+        "LLM_PROVIDER": "openai", "LLM_MODEL": "qwen2.5-coder:7b",
+        "OPENAI_API_KEY": "local-key", "OPENAI_BASE_URL": "http://localhost:11434/v1",
+        "PLANNER_PROVIDER": "google_genai", "PLANNER_MODEL": "gemini-3.8-flash",
+        "GOOGLE_API_KEY": "google-key",
+    })
+    assert mixed_providers.model_config("planner") == (
+        "google_genai", "gemini-3.8-flash", "google-key")
+    assert mixed_providers.model_config("worker") == ("openai", "qwen2.5-coder:7b", "local-key")
+
+
+def test_hybrid_create_chat_model_uses_role_base_url_and_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    observed: list[dict[str, Any]] = []
+
+    def chat_openai(**kwargs):
+        observed.append(kwargs)
+        return "model"
+
+    monkeypatch.setitem(sys.modules, "langchain_openai", SimpleNamespace(ChatOpenAI=chat_openai))
+    settings = Settings.from_env(env_file=None, environ={
+        "LLM_PROVIDER": "openai", "LLM_MODEL": "fallback-model",
+        "OPENAI_API_KEY": "fallback-key", "OPENAI_BASE_URL": "http://localhost:11434/v1",
+        "PLANNER_MODEL": "planner-model", "PLANNER_BASE_URL": "https://planner.example.test/v1",
+        "PLANNER_API_KEY": "planner-key", "WORKER_MODEL": "qwen2.5-coder:7b",
+    })
+    assert create_chat_model(settings, "planner") == "model"
+    assert create_chat_model(settings, "worker") == "model"
+    assert observed == [
+        {"model": "planner-model", "api_key": "planner-key",
+         "base_url": "https://planner.example.test/v1", "temperature": 0},
+        {"model": "qwen2.5-coder:7b", "api_key": "fallback-key",
+         "base_url": "http://localhost:11434/v1", "temperature": 0},
+    ]
+
+
+def test_env_example_documents_hybrid_role_overrides() -> None:
+    content = (Path(__file__).resolve().parents[1] / ".env.example").read_text(encoding="utf-8")
+    for name in ("LLM_MODEL", "PLANNER_BASE_URL", "PLANNER_API_KEY",
+                 "WORKER_BASE_URL", "WORKER_API_KEY", "WORKER_MODEL"):
+        assert name in content
+
+
 def _scope(today: date | None = None) -> dict[str, Any]:
     today = today or date.today()
     return {

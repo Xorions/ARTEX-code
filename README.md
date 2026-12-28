@@ -60,6 +60,44 @@ uv run python -m src.main --gui
 
 The dashboard binds to `127.0.0.1:8000` by default. Override the bind address with `--host` and `--port` when needed. The GUI exposes scope controls and report/memory data, so bind it only on a trusted interface.
 
+### Hybrid Multi-Agent LLM configuration
+
+Planner and Worker can each use a different provider, model, OpenAI-compatible
+base URL, and API key. Any unset `PLANNER_*` or `WORKER_*` variable falls back
+to the global `LLM_PROVIDER`, `LLM_MODEL`, `OPENAI_BASE_URL`, and provider API
+key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GOOGLE_API_KEY`). Keep
+credentials in `.env`; `.env` is git-ignored and `.env.example` contains only
+placeholders.
+
+Example: Planner uses an external OpenAI-compatible endpoint (for example
+Gemini's OpenAI compatibility endpoint or OpenAI), while Worker stays on local
+Ollama:
+
+```dotenv
+# Global fallback
+LLM_PROVIDER=openai
+LLM_MODEL=qwen2.5-coder:7b
+OPENAI_BASE_URL=http://localhost:11434/v1
+OPENAI_API_KEY=<ollama-placeholder>
+
+# Planner override (external OpenAI-compatible API)
+PLANNER_PROVIDER=openai
+PLANNER_MODEL=<planner-model-name>
+PLANNER_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
+PLANNER_API_KEY=<your-planner-api-key>
+
+# Worker override (or omit WORKER_* to inherit the global Ollama settings)
+WORKER_PROVIDER=openai
+WORKER_MODEL=qwen2.5-coder:7b
+WORKER_BASE_URL=http://localhost:11434/v1
+WORKER_API_KEY=<ollama-placeholder>
+```
+
+For local Ollama, any non-empty placeholder API key (such as `ollama`) is
+accepted. For a native Gemini or Anthropic setup, set `PLANNER_PROVIDER` to
+`google_genai` or `anthropic` and use `GOOGLE_API_KEY`/`ANTHROPIC_API_KEY` or
+the role-specific `PLANNER_API_KEY`/`WORKER_API_KEY` override.
+
 ## Architecture
 
 The orchestration uses a Planner → Intent → Worker loop. The Planner selects existing target nodes from the Asset Graph. Workers receive the documented Python functions in `sandbox_env/tools_sdk/`, validate generated scripts against scope guardrails, and execute them in short-lived Docker containers.

@@ -176,8 +176,12 @@ def prepare_run_scope(scope: dict[str, Any], target_filter: str | None = None,
 def create_chat_model(settings: Settings, role: str) -> Any:
     """Build one provider chat model using the selected role configuration.
 
+    Role-specific settings (``PLANNER_*`` or ``WORKER_*``) override the global
+    LLM configuration for provider, model, API key, and OpenAI-compatible base
+    URL. Unset role values fall back to the global configuration.
+
     Args:
-        settings: Loaded global settings containing provider credentials.
+        settings: Loaded settings containing global and per-role credentials.
         role: Either ``planner`` or ``worker``.
 
     Returns:
@@ -191,7 +195,7 @@ def create_chat_model(settings: Settings, role: str) -> Any:
     try:
         if provider == "openai":
             from langchain_openai import ChatOpenAI
-            base_url = (settings.openai_base_url or "").strip()
+            base_url = (settings.base_url_for(role) or "").strip()
             if base_url:
                 return ChatOpenAI(model=model, api_key=api_key, base_url=base_url, temperature=0)
             return ChatOpenAI(model=model, api_key=api_key, temperature=0)
