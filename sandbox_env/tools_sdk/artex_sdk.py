@@ -12,8 +12,38 @@ from .web import ScopeViolationError, _load_scope_snapshot, _validate_scoped_url
 _MAX_BATCH_PATHS = 20
 _MAX_REGEX_TEXT = 20_000
 _MAX_REGEX_MATCHES = 100
+_HTTP_LIKELY_PORTS = (80, 443, 3000, 5000, 8000, 8008, 8080, 8081, 8088, 8443, 8888, 9000)
+_HTTPS_PORTS = {443, 8443}
 __all__ = ["build_url", "get", "post", "head", "batch_probe", "extract_json_keys",
            "status_code_summary", "check_security_headers", "regex_match"]
+
+
+def _first_valid_base(candidates: Sequence[Any], snapshot: Mapping[str, Any]) -> str | None:
+    """Return the first candidate origin URL accepted by the scope snapshot."""
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue
+        try:
+            return _validate_scoped_url(candidate, snapshot, redirect_hop=False)
+        except ScopeViolationError:
+            continue
+    return None
+
+
+def _origins_for_open_ports(hostname: str, ports: Sequence[int]) -> list[str]:
+    """Build candidate HTTP origins for open TCP ports, preferring common HTTP ports."""
+    host = hostname.rstrip(".")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    ordered = [port for port in ports if port in _HTTP_LIKELY_PORTS]
+    ordered.extend(port for port in ports if port not in _HTTP_LIKELY_PORTS)
+    origins: list[str] = []
+    for port in ordered:
+        scheme = "https" if port in _HTTPS_PORTS else "http"
+        origin = f"{scheme}://{host}" if port in {80, 443} else f"{scheme}://{host}:{port}"
+        if origin not in origins:
+            origins.append(origin)
+    return origins
 
 
 def build_url(path: str, base_url: str | None = None) -> str:
@@ -23,8 +53,11 @@ def build_url(path: str, base_url: str | None = None) -> str:
         path: Relative endpoint path, such as ``/rest/products/search``.
         base_url: Optional absolute base URL. If omitted, the first currently
             confirmed ``known_http_endpoints`` entry is selected. When none is
-            available, the first concrete hostname/IP in ``targets.allowed``
-            is used with HTTP's default port.
+            available, open TCP ports recorded in ``known_open_ports`` (from
+            ``recon.port_scan``) are tried against the allowed hostname/IP,
+            preferring common HTTP ports. If no open port is known either, the
+            first concrete hostname/IP in ``targets.allowed`` is used with
+            HTTP's default port.
 
     Returns:
         An absolute HTTP(S) URL validated against the current scope snapshot.
@@ -32,7 +65,8 @@ def build_url(path: str, base_url: str | None = None) -> str:
     Example:
         ``url = build_url("/rest/products/search")`` may return
         ``"http://juice-shop:3000/rest/products/search"`` when that base was
-        confirmed by an earlier in-scope HTTP probe.
+        confirmed by an earlier in-scope HTTP probe or when port 3000 was
+        recorded as open by ``recon.port_scan``.
     """
     if not isinstance(path, str) or not path or len(path) > 2_048:
         raise ValueError("path must be a non-empty string no longer than 2048 characters")
@@ -40,31 +74,38 @@ def build_url(path: str, base_url: str | None = None) -> str:
     if path.startswith("//") or path_parts.scheme or path_parts.netloc:
         raise ValueError("path must be relative and may not replace the scoped host")
     snapshot = _load_scope_snapshot()
-    candidates = [base_url] if base_url is not None else snapshot.get("known_http_endpoints", [])
-    if not isinstance(candidates, list):
-        candidates = []
-    selected: str | None = None
-    for candidate in candidates:
-        if not isinstance(candidate, str):
-            continue
-        try:
-            selected = _validate_scoped_url(candidate, snapshot, redirect_hop=False)
-            break
-        except ScopeViolationError:
-            continue
+    if base_url is not None:
+        base_candidates: list[Any] = [base_url]
+    else:
+        endpoints = snapshot.get("known_http_endpoints", [])
+        base_candidates = list(endpoints) if isinstance(endpoints, list) else []
+    selected = _first_valid_base(base_candidates, snapshot)
     if selected is None and base_url is None:
+        raw_ports = snapshot.get("known_open_ports", [])
+        open_ports: list[int] = []
+        if isinstance(raw_ports, list):
+            for port in raw_ports:
+                if (isinstance(port, int) and not isinstance(port, bool)
+                        and 1 <= port <= 65535 and port not in open_ports):
+                    open_ports.append(port)
+        allowed_hosts: list[str] = []
         for rule in snapshot["targets"]["allowed"]:
             if not isinstance(rule, dict) or rule.get("type") not in {"domain", "ip"}:
                 continue
             hostname = rule.get("value")
-            if not isinstance(hostname, str) or "*" in hostname:
+            if not isinstance(hostname, str) or not hostname.strip() or "*" in hostname:
                 continue
-            candidate = f"http://{hostname.rstrip('.')}"
-            try:
-                selected = _validate_scoped_url(candidate, snapshot, redirect_hop=False)
-                break
-            except ScopeViolationError:
-                continue
+            allowed_hosts.append(hostname.strip().rstrip("."))
+        if open_ports:
+            for hostname in allowed_hosts:
+                selected = _first_valid_base(_origins_for_open_ports(hostname, open_ports), snapshot)
+                if selected is not None:
+                    break
+        if selected is None:
+            for hostname in allowed_hosts:
+                selected = _first_valid_base([f"http://{hostname}"], snapshot)
+                if selected is not None:
+                    break
     if selected is None:
         raise ScopeViolationError("No in-scope HTTP base URL is available for this path")
     result = urllib.parse.urljoin(selected.rstrip("/") + "/", path.lstrip("/"))
@@ -195,7 +236,7 @@ def extract_json_keys(payload: str | Mapping[str, Any], keys: Sequence[str]) -> 
 
 
 def status_code_summary(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Count response statuses and transport errors from HTTP result mappings.
+    """Count response statuses and list transport failures from HTTP result mappings.
 
     Args:
         results: Sequence of mappings returned by ``get``, ``post``, ``head``,
@@ -204,18 +245,40 @@ def status_code_summary(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     Returns:
         ``{"total": int, "reachable": int, "errors": int,
         "by_status": {status_string: count}}``. Reachable means an integer
-        HTTP status was received, including 4xx/5xx responses.
+        HTTP status was received, including 4xx/5xx responses. When ``errors``
+        is greater than zero, the mapping also contains ``"failures"``: a list
+        with each attempted ``url``, the ``error`` detail, and ``path`` or
+        ``method`` when available, so failed probes can be debugged.
 
     Example:
         ``status_code_summary(batch_probe(["/", "/health"]))``
     """
-    statuses = Counter(str(result["status"]) for result in results
-                       if isinstance(result, Mapping) and isinstance(result.get("status"), int)
-                       and not isinstance(result.get("status"), bool))
+    statuses: Counter[str] = Counter()
+    failures: list[dict[str, Any]] = []
     total = len(results)
+    for result in results:
+        if not isinstance(result, Mapping):
+            failures.append({"error": "result is not a mapping"})
+            continue
+        status = result.get("status")
+        if isinstance(status, int) and not isinstance(status, bool):
+            statuses[str(status)] += 1
+            continue
+        failure: dict[str, Any] = {}
+        for key in ("method", "path", "url"):
+            value = result.get(key)
+            if isinstance(value, str) and value:
+                failure[key] = value
+        error = result.get("error")
+        failure["error"] = str(error)[:500] if error else "no HTTP status received"
+        failures.append(failure)
     reachable = sum(statuses.values())
-    return {"total": total, "reachable": reachable, "errors": total - reachable,
-            "by_status": dict(sorted(statuses.items()))}
+    summary: dict[str, Any] = {"total": total, "reachable": reachable,
+                               "errors": total - reachable,
+                               "by_status": dict(sorted(statuses.items()))}
+    if failures:
+        summary["failures"] = failures
+    return summary
 
 
 def check_security_headers(headers: Mapping[str, Any]) -> dict[str, Any]:

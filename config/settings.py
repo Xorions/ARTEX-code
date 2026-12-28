@@ -23,6 +23,8 @@ class Settings:
     worker_provider: str | None = None
     planner_model: str | None = None
     worker_model: str | None = None
+    planner_max_tokens: int = 4096
+    planner_timeout_seconds: int = 120
     max_retries: int = 3
     sandbox_timeout_seconds: int = 120
     max_output_chars: int = 2_000
@@ -32,6 +34,10 @@ class Settings:
     sandbox_image: str = "artex-lite-sandbox:latest"
     host_tools_sdk_path: str | None = None
     openai_base_url: str | None = field(default=None, repr=False)
+    planner_base_url: str | None = field(default=None, repr=False)
+    worker_base_url: str | None = field(default=None, repr=False)
+    planner_api_key: str | None = field(default=None, repr=False)
+    worker_api_key: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = ".env",
@@ -78,6 +84,7 @@ class Settings:
         for name, selected in (("PLANNER_PROVIDER", planner_provider), ("WORKER_PROVIDER", worker_provider)):
             if selected not in supported:
                 raise SettingsError(f"{name} must be one of: {', '.join(sorted(supported))}")
+        global_model = value("LLM_MODEL") or "gpt-4o-mini"
 
         return cls(
             openai_api_key=value("OPENAI_API_KEY"),
@@ -86,8 +93,14 @@ class Settings:
             google_api_key=value("GOOGLE_API_KEY"),
             planner_provider=planner_provider,
             worker_provider=worker_provider,
-            planner_model=value("PLANNER_MODEL", "gpt-4o-mini"),
-            worker_model=value("WORKER_MODEL", "gpt-4o-mini"),
+            planner_model=value("PLANNER_MODEL") or global_model,
+            worker_model=value("WORKER_MODEL") or global_model,
+            planner_max_tokens=integer("PLANNER_MAX_TOKENS", 4096, 256, 32_768),
+            planner_timeout_seconds=integer("PLANNER_TIMEOUT_SECONDS", 120, 5, 3_600),
+            planner_base_url=value("PLANNER_BASE_URL"),
+            worker_base_url=value("WORKER_BASE_URL"),
+            planner_api_key=value("PLANNER_API_KEY"),
+            worker_api_key=value("WORKER_API_KEY"),
             max_retries=integer("MAX_RETRIES", 3, 0, 3),
             sandbox_timeout_seconds=integer("SANDBOX_TIMEOUT_SECONDS", 120, 1, 3_600),
             max_output_chars=integer("MAX_OUTPUT_CHARS", 2_000, 1, 2_000),
@@ -98,24 +111,60 @@ class Settings:
             host_tools_sdk_path=value("HOST_TOOLS_SDK_PATH"),
         )
 
+    @staticmethod
+    def _normalize_role(role: str) -> str:
+        normalized_role = role.lower()
+        if normalized_role not in {"planner", "worker"}:
+            raise SettingsError("role must be planner or worker")
+        return normalized_role
+
     def api_key_for(self, provider: str | None) -> str | None:
-        """Return the configured API key for one supported model provider."""
+        """Return the configured global API key for one supported model provider."""
         return {"openai": self.openai_api_key,
                 "anthropic": self.anthropic_api_key,
                 "google_genai": self.google_api_key}.get(provider or "")
 
+    def api_key_for_role(self, role: str) -> str | None:
+        """Return a role-specific API key, falling back to the global provider key.
+
+        Args:
+            role: Either ``planner`` or ``worker``.
+
+        Returns:
+            ``PLANNER_API_KEY``/``WORKER_API_KEY`` when set, otherwise the global
+            API key matching the role's selected provider.
+        """
+        normalized_role = self._normalize_role(role)
+        if normalized_role == "planner":
+            provider, role_key = self.planner_provider, self.planner_api_key
+        else:
+            provider, role_key = self.worker_provider, self.worker_api_key
+        return role_key or self.api_key_for(provider)
+
+    def base_url_for(self, role: str) -> str | None:
+        """Return a role-specific base URL, falling back to ``OPENAI_BASE_URL``.
+
+        Args:
+            role: Either ``planner`` or ``worker``.
+
+        Returns:
+            ``PLANNER_BASE_URL``/``WORKER_BASE_URL`` when set, otherwise the
+            global OpenAI-compatible base URL.
+        """
+        normalized_role = self._normalize_role(role)
+        role_url = self.planner_base_url if normalized_role == "planner" else self.worker_base_url
+        return role_url or self.openai_base_url
+
     def model_config(self, role: str) -> tuple[str, str, str]:
         """Return provider, model name, and non-empty key for Planner or Worker."""
-        normalized_role = role.lower()
+        normalized_role = self._normalize_role(role)
         if normalized_role == "planner":
             provider, model = self.planner_provider, self.planner_model
-        elif normalized_role == "worker":
-            provider, model = self.worker_provider, self.worker_model
         else:
-            raise SettingsError("role must be planner or worker")
+            provider, model = self.worker_provider, self.worker_model
         if not provider or not model:
             raise SettingsError(f"{normalized_role} provider and model must be configured")
-        api_key = self.api_key_for(provider)
+        api_key = self.api_key_for_role(normalized_role)
         if not api_key:
             raise SettingsError(f"API key for {provider} is not configured")
         return provider, model, api_key

@@ -29,9 +29,34 @@ application will reject unknown assets and attach the authoritative scope
 snapshot itself. A CRITICAL finding with confidence `unconfirmed` must be
 verified; the application independently enforces that requirement.
 
-Avoid repeating the same type, target, and objective combinations listed in
-`recent_completed_or_skipped_intents`. Propose a different useful task only
+Avoid repeating the same type, target, and objective combinations covered by
+`exploration_summary` (`open_ports`, `probed_paths`, `findings_so_far`, and
+`exhausted_vectors`). Propose a different useful task only
 when it advances the assessment; do not vary wording alone to repeat completed
 work.
+
+Do not stop after the initial recon tasks (DNS lookup, port scan, and an HTTP
+probe of the root `/`) complete. After that baseline, keep investigating:
+review `exploration_summary`, `known_surface`, and `findings_so_far`, then
+propose follow-up Intents for interesting endpoints that responded with HTTP
+200, 401, 403, or 500. Drive deeper exploration with the exact action names
+listed in `actions.allowed`; for example:
+- Request and analyze the JSON or HTML response body of discovered endpoints
+  such as `/rest/admin/application-configuration`, `/ftp`, `/metrics`, and
+  `/api` (for example with `enum` when allowed), looking for concrete keys,
+  routes, files, or misconfiguration evidence.
+- Inspect response headers, security headers, and CORS configuration in more
+  detail using the documented `artex_sdk` helpers (for example
+  `batch_probe`, `get`, `head`, `check_security_headers`, and
+  `extract_json_keys`), including `OPTIONS` or different `Origin` headers when
+  allowed by `http_policy`.
+Follow-up Intents on the same host are expected when they target a different
+endpoint path or HTTP method. State the HTTP method and endpoint path in the
+objective (for example `GET /api` or `OPTIONS /api`) so follow-ups are clearly
+distinct from earlier probes. For a genuinely different check on the exact
+same path and method, use a different allowed action or name the helper/tool
+in the objective (for example `check_security_headers` vs `extract_json_keys`).
+Never repeat work already listed in `probed_paths`, and respect
+`exhausted_vectors` and `remaining_vectors`.
 
 {known_surface}

@@ -38,6 +38,7 @@ def test_openai_model_uses_optional_base_url(monkeypatch: pytest.MonkeyPatch, ba
     })
     assert create_chat_model(settings, "planner") == "model"
     assert observed == {"model": "test-model", "api_key": "test-key", "temperature": 0,
+                        "max_tokens": 4096, "timeout": 120,
                         **({"base_url": base_url.strip()} if base_url and base_url.strip() else {})}
 
 
@@ -55,6 +56,158 @@ def test_openai_base_url_from_dotenv_reaches_model(monkeypatch: pytest.MonkeyPat
     create_chat_model(settings, "planner")
     assert observed["base_url"] == "https://gateway.example.test/v1"
     assert Settings.from_env(env_file, environ={"OPENAI_BASE_URL": "https://override.example.test/v1"}).openai_base_url == "https://override.example.test/v1"
+
+
+def test_role_specific_llm_settings_override_global_and_fall_back() -> None:
+    global_only = Settings.from_env(env_file=None, environ={
+        "LLM_PROVIDER": "openai", "LLM_MODEL": "global-model",
+        "OPENAI_API_KEY": "global-key", "OPENAI_BASE_URL": "https://global.example.test/v1",
+    })
+    assert global_only.model_config("planner") == ("openai", "global-model", "global-key")
+    assert global_only.model_config("worker") == ("openai", "global-model", "global-key")
+    assert global_only.base_url_for("planner") == "https://global.example.test/v1"
+    assert global_only.base_url_for("worker") == "https://global.example.test/v1"
+
+    hybrid = Settings.from_env(env_file=None, environ={
+        "LLM_PROVIDER": "openai", "LLM_MODEL": "qwen2.5-coder:7b",
+        "OPENAI_API_KEY": "global-key", "OPENAI_BASE_URL": "http://localhost:11434/v1",
+        "PLANNER_PROVIDER": "openai", "PLANNER_MODEL": "planner-model",
+        "PLANNER_BASE_URL": "https://planner.example.test/v1", "PLANNER_API_KEY": "planner-key",
+        "WORKER_MODEL": "qwen2.5-coder:7b",
+    })
+    assert hybrid.model_config("planner") == ("openai", "planner-model", "planner-key")
+    assert hybrid.base_url_for("planner") == "https://planner.example.test/v1"
+    assert hybrid.model_config("worker") == ("openai", "qwen2.5-coder:7b", "global-key")
+    assert hybrid.base_url_for("worker") == "http://localhost:11434/v1"
+    assert "planner-key" not in repr(hybrid)
+
+    role_keys_only = Settings.from_env(env_file=None, environ={
+        "PLANNER_MODEL": "planner-model", "PLANNER_BASE_URL": "https://planner.example.test/v1",
+        "PLANNER_API_KEY": "planner-key",
+        "WORKER_MODEL": "worker-model", "WORKER_BASE_URL": "http://worker.example.test/v1",
+        "WORKER_API_KEY": "worker-key",
+    })
+    assert role_keys_only.model_config("planner") == ("openai", "planner-model", "planner-key")
+    assert role_keys_only.model_config("worker") == ("openai", "worker-model", "worker-key")
+    assert role_keys_only.base_url_for("worker") == "http://worker.example.test/v1"
+
+    mixed_providers = Settings.from_env(env_file=None, environ={
+        "LLM_PROVIDER": "openai", "LLM_MODEL": "qwen2.5-coder:7b",
+        "OPENAI_API_KEY": "local-key", "OPENAI_BASE_URL": "http://localhost:11434/v1",
+        "PLANNER_PROVIDER": "google_genai", "PLANNER_MODEL": "gemini-3.8-flash",
+        "GOOGLE_API_KEY": "google-key",
+    })
+    assert mixed_providers.model_config("planner") == (
+        "google_genai", "gemini-3.8-flash", "google-key")
+    assert mixed_providers.model_config("worker") == ("openai", "qwen2.5-coder:7b", "local-key")
+
+
+def test_hybrid_create_chat_model_uses_role_base_url_and_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    observed: list[dict[str, Any]] = []
+
+    def chat_openai(**kwargs):
+        observed.append(kwargs)
+        return "model"
+
+    monkeypatch.setitem(sys.modules, "langchain_openai", SimpleNamespace(ChatOpenAI=chat_openai))
+    settings = Settings.from_env(env_file=None, environ={
+        "LLM_PROVIDER": "openai", "LLM_MODEL": "fallback-model",
+        "OPENAI_API_KEY": "fallback-key", "OPENAI_BASE_URL": "http://localhost:11434/v1",
+        "PLANNER_MODEL": "planner-model", "PLANNER_BASE_URL": "https://planner.example.test/v1",
+        "PLANNER_API_KEY": "planner-key", "WORKER_MODEL": "qwen2.5-coder:7b",
+    })
+    assert create_chat_model(settings, "planner") == "model"
+    assert create_chat_model(settings, "worker") == "model"
+    assert observed == [
+        {"model": "planner-model", "api_key": "planner-key",
+         "base_url": "https://planner.example.test/v1", "temperature": 0,
+         "max_tokens": 4096, "timeout": 120},
+        {"model": "qwen2.5-coder:7b", "api_key": "fallback-key",
+         "base_url": "http://localhost:11434/v1", "temperature": 0},
+    ]
+
+
+def test_planner_limits_are_configurable_and_bounded() -> None:
+    settings = Settings.from_env(env_file=None, environ={
+        "PLANNER_MAX_TOKENS": "8192", "PLANNER_TIMEOUT_SECONDS": "45",
+    })
+    assert settings.planner_max_tokens == 8192
+    assert settings.planner_timeout_seconds == 45
+    with pytest.raises(SettingsError, match="PLANNER_MAX_TOKENS"):
+        Settings.from_env(env_file=None, environ={"PLANNER_MAX_TOKENS": "999999"})
+    with pytest.raises(SettingsError, match="PLANNER_TIMEOUT_SECONDS"):
+        Settings.from_env(env_file=None, environ={"PLANNER_TIMEOUT_SECONDS": "0"})
+    with pytest.raises(SettingsError, match="PLANNER_MAX_TOKENS"):
+        Settings.from_env(env_file=None, environ={"PLANNER_MAX_TOKENS": "many"})
+
+
+def test_planner_limits_reach_anthropic_and_google_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    observed: dict[str, dict[str, Any]] = {}
+
+    def chat_anthropic(**kwargs):
+        observed["anthropic"] = kwargs
+        return "anthropic-model"
+
+    def chat_google(**kwargs):
+        observed["google"] = kwargs
+        return "google-model"
+
+    monkeypatch.setitem(sys.modules, "langchain_anthropic", SimpleNamespace(ChatAnthropic=chat_anthropic))
+    monkeypatch.setitem(sys.modules, "langchain_google_genai",
+                        SimpleNamespace(ChatGoogleGenerativeAI=chat_google))
+    anthropic_settings = Settings.from_env(env_file=None, environ={
+        "PLANNER_PROVIDER": "anthropic", "PLANNER_MODEL": "claude-test",
+        "ANTHROPIC_API_KEY": "anthropic-key",
+        "PLANNER_MAX_TOKENS": "512", "PLANNER_TIMEOUT_SECONDS": "30",
+    })
+    assert create_chat_model(anthropic_settings, "planner") == "anthropic-model"
+    assert observed["anthropic"] == {
+        "model": "claude-test", "api_key": "anthropic-key", "temperature": 0,
+        "max_tokens": 512, "timeout": 30,
+    }
+    google_settings = Settings.from_env(env_file=None, environ={
+        "PLANNER_PROVIDER": "google_genai", "PLANNER_MODEL": "gemini-test",
+        "GOOGLE_API_KEY": "google-key",
+        "PLANNER_MAX_TOKENS": "512", "PLANNER_TIMEOUT_SECONDS": "30",
+    })
+    assert create_chat_model(google_settings, "planner") == "google-model"
+    assert observed["google"] == {
+        "model": "gemini-test", "google_api_key": "google-key", "temperature": 0,
+        "max_output_tokens": 512, "timeout": 30,
+    }
+
+
+def test_worker_model_does_not_receive_planner_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    observed: dict[str, Any] = {}
+    monkeypatch.setitem(sys.modules, "langchain_openai",
+                        SimpleNamespace(ChatOpenAI=lambda **kwargs: observed.update(kwargs) or "model"))
+    settings = Settings.from_env(env_file=None, environ={
+        "WORKER_PROVIDER": "openai", "WORKER_MODEL": "worker-model",
+        "OPENAI_API_KEY": "test-key", "PLANNER_MAX_TOKENS": "512", "PLANNER_TIMEOUT_SECONDS": "30",
+    })
+    assert create_chat_model(settings, "worker") == "model"
+    assert observed == {"model": "worker-model", "api_key": "test-key", "temperature": 0}
+
+
+def test_env_example_documents_hybrid_role_overrides() -> None:
+    content = (Path(__file__).resolve().parents[1] / ".env.example").read_text(encoding="utf-8")
+    for name in ("LLM_MODEL", "PLANNER_BASE_URL", "PLANNER_API_KEY",
+                 "PLANNER_MAX_TOKENS", "PLANNER_TIMEOUT_SECONDS",
+                 "WORKER_BASE_URL", "WORKER_API_KEY", "WORKER_MODEL"):
+        assert name in content
 
 
 def _scope(today: date | None = None) -> dict[str, Any]:
@@ -241,15 +394,17 @@ def test_non_dry_run_uses_bounded_workflow_cycles(tmp_path: Path) -> None:
             events.append("sandbox")
 
     workflow = FakeWorkflow()
+    planners: list[Any] = []
     result = run_application(
         _settings(scope_path, database_path), max_iterations=5,
         llm_factory=lambda _settings, role: events.append(f"llm:{role}") or object(),
-        workflow_builder=lambda planner, factory: workflow,
+        workflow_builder=lambda planner, factory: planners.append(planner) or workflow,
         sandbox_factory=FakeSandbox,
     )
     assert result == 0
     assert workflow.cycles == 2
     assert events == ["sandbox", "llm:planner", "llm:worker", "workflow", "workflow"]
+    assert planners[0].timeout_seconds == 120
 
 
 def test_network_failure_stops_real_workflow_before_next_planner_cycle(tmp_path: Path) -> None:

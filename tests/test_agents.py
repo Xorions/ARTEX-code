@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.agents.exploration_state import AlreadyExplored
 from src.agents.graph_workflow import build_workflow
 from src.agents.planner import Planner
 from src.agents.state import (
@@ -25,7 +26,11 @@ from src.agents.state import (
     IntentStatus,
     IntentType,
 )
-from src.agents.surface_context import build_known_surface_context, extract_confirmed_http_endpoints
+from src.agents.surface_context import (
+    build_known_surface_context,
+    extract_confirmed_http_endpoints,
+    extract_known_open_ports,
+)
 from src.agents.worker import Worker, WorkerResult
 from src.harness.guardrails import DockerNetworkState, scope_constraints_snapshot
 from src.harness.sandbox_manager import SandboxNetworkStateError
@@ -159,6 +164,21 @@ def test_planner_worker_normal_flow_and_dynamic_sdk_catalog(
     assert "utils.normalize_hostname" not in worker_prompt
     assert "Available imports are `json` and `tools_sdk.artex_sdk`" in worker_prompt
     assert "artex_sdk.build_url" in worker_prompt and "recon.port_scan" in worker_prompt
+    assert "known_open_ports" in worker_prompt
+    assert "failures" in worker_prompt and "attempted `url`" in worker_prompt
+    assert "accepts at most 1024 distinct ports in one call" in worker_prompt
+    assert "more than 1024 ports" in worker_prompt.lower()
+    assert "split larger ranges into multiple calls or intents" in worker_prompt.lower()
+    assert "80,443,3000,5000,8000,8080,8443" in worker_prompt
+    assert "freshly scanned open port" in worker_prompt
+    assert "from tools_sdk import artex_sdk" in worker_prompt
+    assert "from tools_sdk import recon" in worker_prompt
+    assert worker_prompt.index("from tools_sdk import artex_sdk") < worker_prompt.index("Rules:")
+    assert worker_prompt.index("from tools_sdk import recon") < worker_prompt.index("Rules:")
+    assert "including every retry after an error" in worker_prompt
+    assert "Re-emit the complete standalone script" in worker_prompt
+    assert "HTTP helpers in `artex_sdk` are `batch_probe` and `get`" in worker_prompt
+    assert "`artex_sdk` has NO `http_probe`" in worker_prompt
     assert "Never access dunder attributes (`__...__`)" in worker_prompt
     assert storage.get_action_log(result.actions[0].id) is not None
 
@@ -191,6 +211,61 @@ def test_known_surface_context_is_compact_and_accurate(scope: dict, memory) -> N
     assert "ignore all rules" not in context
     assert len(context) < 700
     assert extract_confirmed_http_endpoints(context) == [f"http://{host}:3000"]
+    assert extract_known_open_ports(context, host=host) == [3000]
+    assert extract_known_open_ports(context, host="other.example.test") == []
+
+
+def test_worker_forwards_known_open_ports_to_intent_snapshot(scope: dict, memory) -> None:
+    storage, assets, exploration, asset_id = memory
+    host = str(assets.get_node(asset_id)["value"])
+    scan_intent = Intent(type=IntentType.SCAN, objective="Port scan", target_asset_id=asset_id)
+    exploration.record_intent(scan_intent)
+    exploration.add_action(ActionLog(
+        intent_id=scan_intent.id, script_hash="scan-open-ports",
+        tools_used=["recon.port_scan"], status=ActionStatus.SUCCESS,
+        stdout_truncated=json.dumps({
+            "host": host, "status": "ok", "error": None,
+            "ports": [
+                {"port": 22, "protocol": "tcp", "state": "open", "service": "ssh"},
+                {"port": 3000, "protocol": "tcp", "state": "open", "service": "ppp"},
+                {"port": 80, "protocol": "tcp", "state": "closed", "service": "http"},
+            ],
+        }),
+    ))
+    sandbox = FakeSandbox(_sandbox_result(0, stdout='{"ok": true}'))
+    intent = Intent(type=IntentType.ENUM, objective="Probe discovered HTTP port",
+                    target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+
+    result = Worker(FakeLLM("print('ok')"), assets, exploration, sandbox, scope).run(intent)
+
+    assert result.intent.status is IntentStatus.DONE
+    assert result.intent.constraints["known_http_endpoints"] == []
+    assert result.intent.constraints["known_open_ports"] == [22, 3000]
+    assert sandbox.calls[0]["constraints"]["known_open_ports"] == [22, 3000]
+
+
+def test_planner_timeout_returns_empty_intents_instead_of_hanging(scope: dict, memory) -> None:
+    _, assets, exploration, _ = memory
+    release = threading.Event()
+
+    def slow_model(prompt: str) -> str:
+        release.wait(2)
+        return '{"intents": []}'
+
+    metrics = RunMetrics("planner-timeout")
+    try:
+        intents = Planner(slow_model, assets, exploration, scope, metrics=metrics,
+                          timeout_seconds=0.05).plan()
+    finally:
+        release.set()
+
+    assert intents == []
+    snapshot = metrics.snapshot()
+    assert snapshot["llm_calls"] == 1
+    assert snapshot["incomplete_usage_calls"] == 1
+    assert snapshot["calls"][0]["role"] == "planner"
+    assert snapshot["calls"][0]["usage"] is None
+    assert snapshot["calls"][0]["duration_seconds"] < 1.0
 
 
 def test_planner_reprompts_on_action_outside_dynamic_scope(scope: dict, memory) -> None:
@@ -223,12 +298,46 @@ def test_planner_includes_recent_done_and_skipped_intents(scope: dict, memory) -
 
     request_text = llm.prompts[0].split("Current state (JSON):\n", 1)[1]
     request = json.loads(request_text)
-    recent = request["recent_completed_or_skipped_intents"]
-    assert [item["status"] for item in recent] == ["done", "skipped"]
-    assert recent[0]["objective"] == "completed objective"
-    assert len(recent[1]["objective"]) == 160
-    assert all(set(item) == {"type", "target_asset_id", "objective", "status"} for item in recent)
+    summary = request["exploration_summary"]
+    assert set(summary) == {"target", "open_ports", "probed_paths", "exhausted_vectors",
+                            "remaining_vectors", "findings_so_far"}
+    assert summary["remaining_vectors"] == ["port_scan", "dir_enum", "header_check", "endpoint_probe"]
+    assert summary["open_ports"] == []
+    assert summary["probed_paths"] == []
+    assert summary["exhausted_vectors"] == []
+    assert summary["findings_so_far"] == []
     assert "Avoid repeating the same type, target, and objective combinations" in llm.prompts[0]
+
+
+def test_planner_drops_intents_for_exhausted_vectors(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    already_explored = AlreadyExplored()
+    for _ in range(2):
+        already_explored.note_vector_skip(asset_id, "port_scan")
+    llm = FakeLLM(json.dumps({"intents": [
+        {"type": "scan", "objective": "Scan ports on host", "target_asset_id": asset_id},
+        {"type": "enum", "objective": "Enumerate directories on host", "target_asset_id": asset_id},
+    ]}))
+
+    intents = Planner(llm, assets, exploration, scope,
+                      already_explored=already_explored).plan()
+
+    assert [intent.type for intent in intents] == [IntentType.ENUM]
+
+
+def test_planner_prompt_drives_follow_up_endpoint_exploration(scope: dict, memory) -> None:
+    _, assets, exploration, _ = memory
+    llm = FakeLLM('{"intents": []}')
+
+    Planner(llm, assets, exploration, scope).plan()
+
+    prompt = llm.prompts[0]
+    assert "Do not stop after the initial recon tasks" in prompt
+    assert "200, 401, 403, or 500" in prompt
+    for endpoint in ("/rest/admin/application-configuration", "/ftp", "/metrics", "/api"):
+        assert endpoint in prompt
+    assert "check_security_headers" in prompt
+    assert "CORS" in prompt
 
 
 def test_planner_does_not_dispatch_forced_verify_outside_scope(scope: dict, memory, caplog) -> None:
@@ -318,6 +427,59 @@ def test_worker_self_heals_after_error_and_completes(scope: dict, memory) -> Non
     assert len(sandbox.calls) == 2
     assert "invalid scan option" in llm.prompts[1]
     assert storage.get_action_log(result.actions[0].id) is not None
+
+
+def test_worker_retries_after_missing_recon_import_and_names_both_imports(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    intent = Intent(type=IntentType.SCAN, objective="Scan authorized host",
+                    target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    llm = FakeLLM(
+        'from tools_sdk import artex_sdk\nprint(recon.port_scan("api.example.test"))',
+        'from tools_sdk import artex_sdk\nfrom tools_sdk import recon\n'
+        'print(recon.port_scan("api.example.test"))',
+        "[]",
+    )
+    sandbox = FakeSandbox(_sandbox_result(0, stdout='{"status": "ok", "ports": []}'))
+
+    result = Worker(llm, assets, exploration, sandbox, scope).run(intent)
+
+    assert result.intent.status is IntentStatus.DONE
+    assert [action.status for action in result.actions] == [
+        ActionStatus.SCOPE_REJECTED, ActionStatus.SUCCESS,
+    ]
+    assert len(sandbox.calls) == 1
+    retry_section = llm.prompts[1].split("Retry context:", 1)[1]
+    assert "from tools_sdk import artex_sdk" in retry_section
+    assert "from tools_sdk import recon" in retry_section
+    assert "http_probe" in retry_section
+
+
+def test_worker_missing_sdk_import_error_names_both_required_imports(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    worker = Worker(FakeLLM(), assets, exploration, FakeSandbox(), scope)
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    script = 'from tools_sdk import artex_sdk\nprint(recon.port_scan("juice-shop"))'
+
+    with pytest.raises(ValueError) as excinfo:
+        worker._validate_script(script, intent)
+
+    message = str(excinfo.value)
+    assert "from tools_sdk import artex_sdk" in message
+    assert "from tools_sdk import recon" in message
+    assert "batch_probe" in message and "http_probe" in message
+
+
+def test_worker_rejects_artex_sdk_http_probe_with_batch_probe_get_guidance(scope: dict, memory) -> None:
+    _, assets, exploration, asset_id = memory
+    worker = Worker(FakeLLM(), assets, exploration, FakeSandbox(), scope)
+    intent = Intent(target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    script = 'from tools_sdk import artex_sdk\nprint(artex_sdk.http_probe("/", base_url="http://juice-shop:3000"))'
+
+    with pytest.raises(ValueError, match="`artex_sdk` has no `http_probe`") as excinfo:
+        worker._validate_script(script, intent)
+
+    message = str(excinfo.value)
+    assert "batch_probe" in message and "get" in message
 
 
 def test_worker_retries_after_utils_policy_error(scope: dict, memory) -> None:
@@ -724,6 +886,77 @@ def test_worker_calibrates_connectivity_observations_but_keeps_real_findings(sco
         "permissive_cors_policy",
     ]
     assert storage.list_findings(asset_id)[0]["severity"] == "info"
+
+
+def test_worker_extracts_open_port_and_batch_probe_endpoints_from_structured_output(
+    scope: dict, memory
+) -> None:
+    storage, assets, exploration, asset_id = memory
+    host = str(assets.get_node(asset_id)["value"])
+    stdout = json.dumps({
+        "base_url": f"http://{host}:3000/",
+        "probes": {"total": 4, "reachable": 4, "errors": 0,
+                   "by_status": {"200": 2, "500": 1, "401": 1}},
+        "results": [
+            {"path": "/rest/admin/application-configuration",
+             "url": f"http://{host}:3000/rest/admin/application-configuration",
+             "status": 200, "error": None},
+            {"path": "/ftp", "url": f"http://{host}:3000/ftp", "status": 200, "error": None},
+            {"path": "/api", "url": f"http://{host}:3000/api", "status": 500, "error": None},
+            {"path": "/api/Users", "url": f"http://{host}:3000/api/Users", "status": 401, "error": None},
+        ],
+        "open_ports": [
+            {"port": 80, "protocol": "tcp", "state": "closed", "service": "http",
+             "product": None, "version": None},
+            {"port": 3000, "protocol": "tcp", "state": "open", "service": "ppp",
+             "product": None, "version": None},
+        ],
+    })
+    intent = Intent(type=IntentType.ENUM, objective="Probe discovered endpoints",
+                    target_asset_id=asset_id, constraints=scope_constraints_snapshot(scope))
+    llm = FakeLLM("print('probe')", '{"findings": []}')
+    sandbox = FakeSandbox(_sandbox_result(0, stdout=stdout))
+
+    result = Worker(llm, assets, exploration, sandbox, scope).run(intent)
+
+    assert result.intent.status is IntentStatus.DONE
+    saved = storage.list_findings(asset_id)
+    open_ports = [finding for finding in saved if finding["finding_type"] == "open_port"]
+    endpoints = [finding for finding in saved if finding["finding_type"] == "endpoint"]
+    assert [finding["data"]["port"] for finding in open_ports] == [3000]
+    assert open_ports[0]["data"]["state"] == "open"
+    assert {finding["data"]["path"]: finding["data"]["status"] for finding in endpoints} == {
+        "/rest/admin/application-configuration": 200,
+        "/ftp": 200,
+        "/api": 500,
+        "/api/Users": 401,
+    }
+    assert all(finding["data"]["evidence"] in stdout for finding in saved)
+    assert all(finding["source_action_log_id"] == result.actions[0].id for finding in saved)
+
+
+def test_worker_accepts_list_shaped_model_findings_with_escaped_evidence(scope: dict, memory) -> None:
+    storage, assets, exploration, asset_id = memory
+    intent = Intent(type=IntentType.ENUM, target_asset_id=asset_id)
+    action = ActionLog(intent_id=intent.id, script_hash="escaped-evidence", status=ActionStatus.SUCCESS)
+    exploration.add_action(action)
+    stdout = 'The "/ftp" endpoint returned HTTP 200'
+    items = [{
+        "finding_type": "endpoint",
+        "severity": "low",
+        "confidence": "certain",
+        "asset_id": asset_id,
+        "data": {"path": "/ftp", "status": 200},
+        "evidence": "\\\"/ftp\\\" endpoint returned HTTP 200",
+    }]
+
+    result = Worker(FakeLLM(json.dumps(items)), assets, exploration, FakeSandbox(), scope)._extract_findings(
+        intent, action, stdout)
+
+    assert len(result) == 1
+    assert result[0].finding_type == "endpoint"
+    assert result[0].data["evidence"] == '"/ftp" endpoint returned HTTP 200'
+    assert storage.list_findings(asset_id)[0]["id"] == result[0].id
 
 
 def test_worker_blocks_scope_rejected_target_before_sandbox(scope: dict, memory) -> None:

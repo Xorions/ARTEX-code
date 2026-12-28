@@ -1,6 +1,7 @@
 """Usage metadata normalization and run timing tests."""
 
 from concurrent.futures import ThreadPoolExecutor
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -52,3 +53,22 @@ def test_parallel_calls_cycles_and_failed_calls_are_counted() -> None:
     assert snapshot["llm_calls"] == 21 and snapshot["incomplete_usage_calls"] == 1
     assert snapshot["cycles"][0]["total_tokens"] == 100
     assert snapshot["cycles"][0]["duration_seconds"] >= 0
+
+
+def test_invoke_with_usage_enforces_hard_timeout_and_records_incomplete_call() -> None:
+    release = threading.Event()
+    metrics = RunMetrics("timeout-run")
+    metrics.start_cycle(1)
+    try:
+        with pytest.raises(TimeoutError, match="exceeded timeout"):
+            invoke_with_usage(lambda _prompt: release.wait(2), "prompt", "planner", metrics,
+                              timeout_seconds=0.05)
+    finally:
+        release.set()
+    metrics.end_cycle()
+    snapshot = metrics.snapshot()
+    assert snapshot["llm_calls"] == 1
+    assert snapshot["incomplete_usage_calls"] == 1
+    assert snapshot["calls"][0]["role"] == "planner"
+    assert snapshot["calls"][0]["usage"] is None
+    assert snapshot["calls"][0]["duration_seconds"] < 1.0
