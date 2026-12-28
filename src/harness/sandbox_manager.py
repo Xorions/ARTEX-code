@@ -5,6 +5,7 @@ import ipaddress
 import os
 import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,12 @@ from src.harness.guardrails import (
     validate_network,
 )
 from src.harness.output_parser import parse_outputs
+
+
+DOCKER_VERIFY_TIMEOUT_SECONDS = 30
+# Docker Desktop on Windows can stall when several parallel workers invoke
+# `docker inspect` at once, so network/proxy verification runs one at a time.
+_DOCKER_VERIFY_LOCK = threading.Lock()
 
 
 class SandboxNetworkStateError(RuntimeError):
@@ -86,6 +93,29 @@ class SandboxManager:
         self.max_output_chars = max_output_chars
         self.tools_sdk_host_path = resolve_tools_sdk_host_path(host_tools_sdk_path)
 
+    @staticmethod
+    def _run_docker_verify(command: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run a read-only Docker verification command, retrying one timeout.
+
+        Parallel workers share one lock around verification, but Docker Desktop
+        can still transiently stall a single CLI call. Each attempt waits
+        ``DOCKER_VERIFY_TIMEOUT_SECONDS``; a timeout is retried once and then
+        fails closed with a descriptive error.
+        """
+        for attempt in range(2):
+            try:
+                return subprocess.run(
+                    command, capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=DOCKER_VERIFY_TIMEOUT_SECONDS, check=False)
+            except subprocess.TimeoutExpired as exc:
+                if attempt == 0:
+                    continue
+                raise RuntimeError(
+                    "Docker network verification command timed out after "
+                    f"{DOCKER_VERIFY_TIMEOUT_SECONDS} seconds (retried once): "
+                    + " ".join(command)) from exc
+        raise AssertionError("unreachable")
+
     def network_state(self, network_policy: dict[str, Any] | None = None,
                       targets: dict[str, Any] | None = None) -> DockerNetworkState:
         """Inspect and validate none, internal-lab, and scoped-egress modes.
@@ -96,15 +126,20 @@ class SandboxManager:
         a running allowlist-enforcing proxy attached to it, and a generated proxy
         config that exactly matches the current scope allowlist. Any failed
         verification fails closed instead of falling back to an open bridge.
+        Verification is serialized across worker threads to avoid piling up
+        Docker CLI inspections on Docker Desktop.
         """
+        with _DOCKER_VERIFY_LOCK:
+            return self._verify_network_state(network_policy, targets)
+
+    def _verify_network_state(self, network_policy: dict[str, Any] | None,
+                              targets: dict[str, Any] | None) -> DockerNetworkState:
         policy = validate_sandbox_network_policy(network_policy or {
             "mode": "none", "deny_host_network": True, "egress_allowlist": []}, targets)
         if policy["mode"] == "scoped_egress":
             return self._scoped_egress_network_state(policy, targets)
         if policy["mode"] == "none":
-            completed = subprocess.run([self.docker_binary, "network", "inspect", "none"],
-                                   capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                   timeout=10, check=False)
+            completed = self._run_docker_verify([self.docker_binary, "network", "inspect", "none"])
             if completed.returncode != 0:
                 detail = (completed.stderr or "").strip() or (completed.stdout or "").strip()
                 raise RuntimeError(f"Unable to inspect Docker's none network: {detail}")
@@ -121,9 +156,7 @@ class SandboxManager:
                                       egress_allowlist=(), policy_enforced=True)
 
         network_name = policy["lab_network_name"]
-        completed = subprocess.run([self.docker_binary, "network", "inspect", network_name],
-                                   capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                   timeout=10, check=False)
+        completed = self._run_docker_verify([self.docker_binary, "network", "inspect", network_name])
         if completed.returncode != 0:
             detail = (completed.stderr or "").strip() or (completed.stdout or "").strip()
             raise RuntimeError(f"Unable to inspect configured Docker lab network: {detail}")
@@ -158,18 +191,15 @@ class SandboxManager:
         if not isinstance(container_entries, dict):
             raise RuntimeError("Docker lab network returned an invalid Containers mapping")
         for container_id, network_endpoint in container_entries.items():
-            inspect = subprocess.run([self.docker_binary, "inspect", container_id],
-                                     capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                     timeout=10, check=False)
+            inspect = self._run_docker_verify([self.docker_binary, "inspect", container_id])
             if inspect.returncode != 0:
                 detail = (inspect.stderr or "").strip() or (inspect.stdout or "").strip()
                 # Docker Desktop can remove a one-shot container after the
                 # first network snapshot and before this inspect call.
                 # Ignore only a disappeared old entry after confirming no new
                 # attachment or network change appeared in a fresh snapshot.
-                refreshed = subprocess.run([self.docker_binary, "network", "inspect", network_name],
-                                            capture_output=True, text=True, encoding="utf-8",
-                                            errors="replace", timeout=10, check=False)
+                refreshed = self._run_docker_verify(
+                    [self.docker_binary, "network", "inspect", network_name])
                 refresh_detail = (refreshed.stderr or "").strip() or (refreshed.stdout or "").strip()
                 disappeared = False
                 if refreshed.returncode == 0:
@@ -270,10 +300,8 @@ class SandboxManager:
         if not isinstance(targets, dict):
             raise RuntimeError("scoped_egress requires target scope for proxy verification")
         expected_config = render_squid_config({"sandbox_network": policy, "targets": targets})
-        completed = subprocess.run(
-            [self.docker_binary, "network", "inspect", EGRESS_NETWORK_NAME],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=10, check=False)
+        completed = self._run_docker_verify(
+            [self.docker_binary, "network", "inspect", EGRESS_NETWORK_NAME])
         if completed.returncode != 0:
             detail = (completed.stderr or "").strip() or (completed.stdout or "").strip()
             raise RuntimeError(f"Unable to inspect configured Docker egress network: {detail}")
@@ -296,10 +324,8 @@ class SandboxManager:
         connected_container_details: list[str] = []
         proxy_container_id: str | None = None
         for container_id in container_entries:
-            inspect = subprocess.run(
-                [self.docker_binary, "inspect", container_id],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=10, check=False)
+            inspect = self._run_docker_verify(
+                [self.docker_binary, "inspect", container_id])
             if inspect.returncode != 0:
                 detail = (inspect.stderr or "").strip() or (inspect.stdout or "").strip()
                 raise RuntimeError(
@@ -347,10 +373,8 @@ class SandboxManager:
         if proxy_container_id is None:
             raise RuntimeError(
                 "The allowlist-enforcing egress proxy is not attached to the egress network")
-        exec_completed = subprocess.run(
-            [self.docker_binary, "exec", proxy_container_id, "cat", EGRESS_PROXY_CONFIG_PATH],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=10, check=False)
+        exec_completed = self._run_docker_verify(
+            [self.docker_binary, "exec", proxy_container_id, "cat", EGRESS_PROXY_CONFIG_PATH])
         if exec_completed.returncode != 0:
             detail = (exec_completed.stderr or "").strip() or (exec_completed.stdout or "").strip()
             raise RuntimeError(f"Unable to verify egress proxy allowlist configuration: {detail}")

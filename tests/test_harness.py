@@ -1,6 +1,9 @@
 """Unit coverage for scope enforcement, output parsing and sandbox setup."""
 
 import json
+import subprocess
+import threading
+import time
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -726,3 +729,98 @@ def test_sandbox_manager_rejects_egress_network_without_proxy(monkeypatch: pytes
     targets = {"allowed": [{"type": "domain", "value": "api.example.com"}], "denied": []}
     with pytest.raises(RuntimeError, match="not attached to the egress network"):
         SandboxManager().network_state(policy, targets)
+
+
+def test_egress_verification_uses_30s_timeout_and_retries_timeout_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy = {"mode": "scoped_egress", "egress_allowlist": [], "deny_host_network": True}
+    targets = {"allowed": [{"type": "domain", "value": "api.example.com"}], "denied": []}
+    expected_config = render_squid_config({"sandbox_network": policy, "targets": targets})
+    timeouts: list[int | float | None] = []
+    network_attempts = 0
+
+    def fake_run(command, **kwargs):
+        nonlocal network_attempts
+        timeouts.append(kwargs["timeout"])
+        if command[1:] == ["network", "inspect", EGRESS_NETWORK_NAME]:
+            network_attempts += 1
+            if network_attempts == 1:
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+                "Name": EGRESS_NETWORK_NAME, "Driver": "bridge", "Internal": True,
+                "Containers": {"proxy-id": {}},
+            }]))
+        if command[1] == "inspect":
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+                "Name": "/artex-egress-proxy-1", "State": {"Running": True},
+                "Config": {"Labels": {"artex.role": "egress-proxy"}},
+            }]))
+        if command[1:3] == ["exec", "proxy-id"]:
+            return SimpleNamespace(returncode=0, stderr="", stdout=expected_config)
+        raise AssertionError(f"unexpected command: {command}")
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    state = SandboxManager().network_state(policy, targets)
+
+    assert state.network_mode == "scoped_egress"
+    assert network_attempts == 2
+    assert timeouts == [30, 30, 30, 30]
+
+
+def test_egress_verification_fails_closed_after_retried_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timeouts: list[int | float | None] = []
+
+    def fake_run(command, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    policy = {"mode": "scoped_egress", "egress_allowlist": [], "deny_host_network": True}
+    targets = {"allowed": [{"type": "domain", "value": "api.example.com"}], "denied": []}
+    with pytest.raises(RuntimeError, match="timed out after 30 seconds.*retried once"):
+        SandboxManager().network_state(policy, targets)
+    assert timeouts == [30, 30]
+
+
+def test_parallel_network_verification_is_serialized(monkeypatch: pytest.MonkeyPatch) -> None:
+    active = 0
+    max_active = 0
+    active_lock = threading.Lock()
+    barrier = threading.Barrier(2)
+
+    def fake_run(command, **kwargs):
+        nonlocal active, max_active
+        with active_lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time.sleep(0.05)
+            return SimpleNamespace(returncode=0, stderr="",
+                                   stdout='[{"Name":"none","Driver":"null"}]')
+        finally:
+            with active_lock:
+                active -= 1
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    results: list[str] = []
+    errors: list[Exception] = []
+
+    def verify() -> None:
+        try:
+            barrier.wait(timeout=5)
+            results.append(SandboxManager().network_state().network_mode)
+        except Exception as exc:  # pragma: no cover - surfaced by the assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=verify) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert errors == []
+    assert results == ["none", "none"]
+    assert max_active == 1
