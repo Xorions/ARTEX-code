@@ -1,7 +1,7 @@
 """Unit tests for SQLite storage and graph wrappers."""
 
 from src.agents.state import ActionLog, ActionStatus, Finding, Intent
-from src.memory.asset_graph import AssetGraph, deduplicate_findings
+from src.memory.asset_graph import AssetGraph, deduplicate_findings, normalize_finding_type
 from src.memory.exploration_graph import ExplorationGraph
 from src.memory.storage import SQLiteStorage
 
@@ -53,6 +53,73 @@ def test_report_dedup_counts_legacy_findings_by_distinct_action_ids() -> None:
     assert len(deduplicated) == 1
     assert deduplicated[0]["data"]["occurrence_count"] == 2
     assert deduplicated[0]["data"]["action_ids"] == ["action-a", "action-b"]
+
+
+def test_normalize_finding_type_collapses_known_aliases() -> None:
+    assert normalize_finding_type("HTTP Endpoint") == "endpoint"
+    assert normalize_finding_type("endpoint") == "endpoint"
+    assert normalize_finding_type("http-endpoint") == "endpoint"
+    assert normalize_finding_type("HTTPEndpoint") == "endpoint"
+    assert normalize_finding_type("OPEN_PORT") == "open_port"
+    assert normalize_finding_type("Missing Security Header") == "missing_security_header"
+    assert normalize_finding_type("") == ""
+
+
+def test_report_dedup_normalizes_http_endpoint_alias_before_merging() -> None:
+    findings = [
+        {"id": "finding-http-root", "asset_id": "asset", "finding_type": "HTTP Endpoint",
+         "severity": "info", "confidence": "certain", "source_action_log_id": "action-a",
+         "data": {"path": "/", "url": "http://172.20.0.2:3000/", "status": 200,
+                  "evidence": "root", "action_ids": ["action-a"], "occurrence_count": 1}},
+        {"id": "finding-root", "asset_id": "asset", "finding_type": "endpoint",
+         "severity": "info", "confidence": "certain", "source_action_log_id": "action-b",
+         "data": {"path": "/", "url": "http://172.20.0.2:3000/", "status": 200,
+                  "evidence": "root response", "action_ids": ["action-b"], "occurrence_count": 1}},
+        {"id": "finding-http-robots", "asset_id": "asset", "finding_type": "HTTP Endpoint",
+         "severity": "info", "confidence": "certain", "source_action_log_id": "action-a",
+         "data": {"path": "/robots.txt", "url": "http://172.20.0.2:3000/robots.txt",
+                  "status": 200, "action_ids": ["action-a"], "occurrence_count": 1}},
+        {"id": "finding-robots", "asset_id": "asset", "finding_type": "endpoint",
+         "severity": "info", "confidence": "certain", "source_action_log_id": "action-b",
+         "data": {"path": "/robots.txt", "url": "http://172.20.0.2:3000/robots.txt",
+                  "status": 200, "action_ids": ["action-b"], "occurrence_count": 1}},
+    ]
+
+    deduplicated = deduplicate_findings(findings)
+
+    assert len(deduplicated) == 2
+    assert {finding["finding_type"] for finding in deduplicated} == {"endpoint"}
+    by_path = {finding["data"]["path"]: finding for finding in deduplicated}
+    assert set(by_path) == {"/", "/robots.txt"}
+    assert by_path["/"]["data"]["occurrence_count"] == 2
+    assert by_path["/"]["data"]["action_ids"] == ["action-a", "action-b"]
+    assert by_path["/"]["data"]["evidence"] == "root response"
+
+
+def test_asset_graph_add_finding_normalizes_http_endpoint_alias(tmp_path) -> None:
+    store = SQLiteStorage(tmp_path / "alias.sqlite")
+    graph = AssetGraph(store)
+    asset = graph.upsert_node("host", "172.20.0.2")
+    first = Finding(asset_id=asset, source_action_log_id="action-a", finding_type="HTTP Endpoint",
+                    confidence="certain", data={"path": "/", "url": "http://172.20.0.2:3000/",
+                                                "status": 200, "action_ids": ["action-a"],
+                                                "occurrence_count": 1})
+    second = Finding(asset_id=asset, source_action_log_id="action-b", finding_type="endpoint",
+                     confidence="certain", data={"path": "/", "url": "http://172.20.0.2:3000/",
+                                                 "status": 200, "action_ids": ["action-b"],
+                                                 "occurrence_count": 1})
+
+    saved_first = graph.add_finding(first)
+    saved_second = graph.add_finding(second)
+
+    assert saved_first.finding_type == "endpoint"
+    assert saved_second.id == saved_first.id
+    findings = store.list_findings(asset)
+    assert len(findings) == 1
+    assert findings[0]["finding_type"] == "endpoint"
+    assert findings[0]["data"]["occurrence_count"] == 2
+    assert findings[0]["data"]["action_ids"] == ["action-a", "action-b"]
+    store.close()
 
 
 def test_script_hash_deduplication_is_scoped_to_run_id() -> None:

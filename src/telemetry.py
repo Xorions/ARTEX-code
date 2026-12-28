@@ -120,12 +120,47 @@ class RunMetrics:
                     "calls": [{**call, "usage": dict(call["usage"]) if call["usage"] else None} for call in self._calls]}
 
 
-def invoke_with_usage(llm: Any, prompt: str, role: str, metrics: RunMetrics | None) -> Any:
-    """Invoke a model and record usage and elapsed time even when the call fails."""
+def _call_llm(llm: Any, prompt: str) -> Any:
+    """Call one injected Runnable or callable model."""
+    return llm.invoke(prompt) if hasattr(llm, "invoke") else llm(prompt)
+
+
+def _invoke_with_timeout(llm: Any, prompt: str, timeout_seconds: float) -> Any:
+    """Run one blocking LLM call in a daemon thread and abandon it on timeout."""
+    outcome: dict[str, Any] = {}
+    finished = threading.Event()
+
+    def call() -> None:
+        try:
+            outcome["response"] = _call_llm(llm, prompt)
+        except BaseException as exc:  # re-raised in the caller's thread
+            outcome["error"] = exc
+        finally:
+            finished.set()
+
+    thread = threading.Thread(target=call, name="artex-llm-call", daemon=True)
+    thread.start()
+    if not finished.wait(timeout_seconds):
+        raise TimeoutError(f"LLM call exceeded timeout of {timeout_seconds:g} seconds")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("response")
+
+
+def invoke_with_usage(llm: Any, prompt: str, role: str, metrics: RunMetrics | None,
+                      *, timeout_seconds: float | None = None) -> Any:
+    """Invoke a model and record usage and elapsed time even when the call fails.
+
+    When ``timeout_seconds`` is provided, the call is bounded by a hard
+    wall-clock timeout in addition to any provider HTTP timeout.
+    """
+    if timeout_seconds is not None and timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be positive")
     start = time.monotonic()
     response = None
     try:
-        response = llm.invoke(prompt) if hasattr(llm, "invoke") else llm(prompt)
+        response = (_call_llm(llm, prompt) if timeout_seconds is None
+                    else _invoke_with_timeout(llm, prompt, float(timeout_seconds)))
         return response
     finally:
         if metrics is not None:

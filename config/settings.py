@@ -23,6 +23,8 @@ class Settings:
     worker_provider: str | None = None
     planner_model: str | None = None
     worker_model: str | None = None
+    planner_max_tokens: int = 4096
+    planner_timeout_seconds: int = 120
     max_retries: int = 3
     sandbox_timeout_seconds: int = 120
     max_output_chars: int = 2_000
@@ -93,6 +95,8 @@ class Settings:
             worker_provider=worker_provider,
             planner_model=value("PLANNER_MODEL") or global_model,
             worker_model=value("WORKER_MODEL") or global_model,
+            planner_max_tokens=integer("PLANNER_MAX_TOKENS", 4096, 256, 32_768),
+            planner_timeout_seconds=integer("PLANNER_TIMEOUT_SECONDS", 120, 5, 3_600),
             planner_base_url=value("PLANNER_BASE_URL"),
             worker_base_url=value("WORKER_BASE_URL"),
             planner_api_key=value("PLANNER_API_KEY"),

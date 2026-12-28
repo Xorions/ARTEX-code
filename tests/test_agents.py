@@ -244,6 +244,30 @@ def test_worker_forwards_known_open_ports_to_intent_snapshot(scope: dict, memory
     assert sandbox.calls[0]["constraints"]["known_open_ports"] == [22, 3000]
 
 
+def test_planner_timeout_returns_empty_intents_instead_of_hanging(scope: dict, memory) -> None:
+    _, assets, exploration, _ = memory
+    release = threading.Event()
+
+    def slow_model(prompt: str) -> str:
+        release.wait(2)
+        return '{"intents": []}'
+
+    metrics = RunMetrics("planner-timeout")
+    try:
+        intents = Planner(slow_model, assets, exploration, scope, metrics=metrics,
+                          timeout_seconds=0.05).plan()
+    finally:
+        release.set()
+
+    assert intents == []
+    snapshot = metrics.snapshot()
+    assert snapshot["llm_calls"] == 1
+    assert snapshot["incomplete_usage_calls"] == 1
+    assert snapshot["calls"][0]["role"] == "planner"
+    assert snapshot["calls"][0]["usage"] is None
+    assert snapshot["calls"][0]["duration_seconds"] < 1.0
+
+
 def test_planner_reprompts_on_action_outside_dynamic_scope(scope: dict, memory) -> None:
     _, assets, exploration, asset_id = memory
     scope["actions"]["allowed"] = ["recon"]

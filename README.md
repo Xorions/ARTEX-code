@@ -85,6 +85,8 @@ PLANNER_PROVIDER=openai
 PLANNER_MODEL=<planner-model-name>
 PLANNER_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
 PLANNER_API_KEY=<your-planner-api-key>
+PLANNER_MAX_TOKENS=4096
+PLANNER_TIMEOUT_SECONDS=120
 
 # Worker override (or omit WORKER_* to inherit the global Ollama settings)
 WORKER_PROVIDER=openai
@@ -97,6 +99,11 @@ For local Ollama, any non-empty placeholder API key (such as `ollama`) is
 accepted. For a native Gemini or Anthropic setup, set `PLANNER_PROVIDER` to
 `google_genai` or `anthropic` and use `GOOGLE_API_KEY`/`ANTHROPIC_API_KEY` or
 the role-specific `PLANNER_API_KEY`/`WORKER_API_KEY` override.
+
+Planner LLM calls are bounded by `PLANNER_MAX_TOKENS` (default `4096`) and
+`PLANNER_TIMEOUT_SECONDS` (default `120`). Both the provider request and the
+Planner invocation wrapper enforce the limits so one cycle cannot produce
+runaway output or hang indefinitely.
 
 ## Architecture
 

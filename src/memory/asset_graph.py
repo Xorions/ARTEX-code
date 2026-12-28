@@ -55,12 +55,13 @@ class AssetGraph:
         """Persist a Finding once per stable identity and return its canonical entry."""
         with self._lock:
             incoming = _finding_payload(finding)
+            incoming["finding_type"] = normalize_finding_type(incoming.get("finding_type"))
             incoming_key = finding_identity_key(incoming)
             for existing in self.storage.list_findings(finding.asset_id):
                 if finding_identity_key(existing) == incoming_key:
                     incoming = merge_finding_payload(existing, incoming)
-                    finding = _finding_from_payload(incoming)
                     break
+            finding = _finding_from_payload(incoming)
             attrs = self.graph.nodes.get(finding.asset_id)
             if attrs is None:
                 self.upsert_node(finding.finding_type, finding.asset_id, {"finding_ids": [finding.id]}, finding.asset_id)
@@ -111,6 +112,23 @@ _CONNECTIVITY_FAILURE_RE = re.compile(
     re.IGNORECASE,
 )
 _CLOSED_PORT_RE = re.compile(r"\b(?:tcp|udp)\s+(?:closed|filtered)\b", re.IGNORECASE)
+_FINDING_TYPE_ALIASES = {
+    "http_endpoint": "endpoint",
+    "http_endpoints": "endpoint",
+    "httpendpoint": "endpoint",
+    "web_endpoint": "endpoint",
+    "openport": "open_port",
+    "open_port_observation": "open_port",
+}
+
+
+def normalize_finding_type(finding_type: Any) -> str:
+    """Return a canonical snake_case finding type with known aliases collapsed."""
+    raw = str(finding_type or "").strip()
+    if not raw:
+        return ""
+    normalized = re.sub(r"[^a-z0-9]+", "_", raw.casefold()).strip("_")
+    return _FINDING_TYPE_ALIASES.get(normalized, normalized or raw.casefold())
 
 
 def calibrate_finding_severity(finding_type: str, data: dict[str, Any], evidence: str,
@@ -153,13 +171,14 @@ def finding_identity_key(finding: dict[str, Any]) -> tuple[Any, ...]:
             for key, value in normalized_data.items()
             if key not in _VOLATILE_DATA_FIELDS
         ))
-    return (str(finding.get("finding_type", "")).strip().casefold(),
+    return (normalize_finding_type(finding.get("finding_type", "")),
             str(finding.get("asset_id", "")).strip(), selected)
 
 
 def merge_finding_payload(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
     """Merge duplicate observations while preserving canonical identity and evidence."""
     merged = dict(existing)
+    merged["finding_type"] = normalize_finding_type(merged.get("finding_type"))
     existing_data = existing.get("data") if isinstance(existing.get("data"), dict) else {}
     incoming_data = incoming.get("data") if isinstance(incoming.get("data"), dict) else {}
     merged_data = dict(existing_data)
@@ -221,6 +240,7 @@ def deduplicate_findings(findings: Iterable[dict[str, Any]]) -> list[dict[str, A
     indexes: dict[tuple[Any, ...], int] = {}
     for finding in findings:
         normalized = dict(finding)
+        normalized["finding_type"] = normalize_finding_type(normalized.get("finding_type"))
         data = normalized.get("data") if isinstance(normalized.get("data"), dict) else {}
         normalized["severity"] = calibrate_finding_severity(
             str(normalized.get("finding_type", "")), data,

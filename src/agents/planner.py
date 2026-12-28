@@ -15,6 +15,7 @@ from src.memory.exploration_graph import ExplorationGraph
 from src.telemetry import RunMetrics, invoke_with_usage
 
 LOGGER = logging.getLogger("artex_lite.planner")
+DEFAULT_PLANNER_TIMEOUT_SECONDS = 120.0
 
 
 class Planner:
@@ -24,7 +25,8 @@ class Planner:
                  scope: dict[str, Any], prompt_path: str | Path | None = None,
                  initial_objective: str | None = None, target_url: str | None = None,
                  metrics: RunMetrics | None = None,
-                 already_explored: AlreadyExplored | None = None) -> None:
+                 already_explored: AlreadyExplored | None = None,
+                 timeout_seconds: float | None = DEFAULT_PLANNER_TIMEOUT_SECONDS) -> None:
         """Bind the LLM, memory graphs, active scope, and optional prompt file."""
         self.llm = llm
         self.asset_graph = asset_graph
@@ -35,6 +37,7 @@ class Planner:
         self.metrics = metrics
         self.prompt_path = Path(prompt_path) if prompt_path else Path(__file__).parents[1] / "prompts" / "planner_prompt.md"
         self.already_explored = already_explored
+        self.timeout_seconds = timeout_seconds
 
     def plan(self) -> list[Intent]:
         """Ask the model for tasks and enforce existing-asset/VERIFY invariants."""
@@ -166,8 +169,9 @@ class Planner:
         return invalid
 
     def _invoke(self, prompt: str) -> Any:
-        """Call an injected Runnable or callable model."""
-        return invoke_with_usage(self.llm, prompt, "planner", self.metrics)
+        """Call an injected Runnable or callable model with a hard timeout."""
+        return invoke_with_usage(self.llm, prompt, "planner", self.metrics,
+                                 timeout_seconds=self.timeout_seconds)
 
     @staticmethod
     def _parse_proposals(response: Any) -> list[dict[str, Any]]:

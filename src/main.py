@@ -178,7 +178,9 @@ def create_chat_model(settings: Settings, role: str) -> Any:
 
     Role-specific settings (``PLANNER_*`` or ``WORKER_*``) override the global
     LLM configuration for provider, model, API key, and OpenAI-compatible base
-    URL. Unset role values fall back to the global configuration.
+    URL. Unset role values fall back to the global configuration. Planner models
+    also receive ``PLANNER_MAX_TOKENS`` and ``PLANNER_TIMEOUT_SECONDS`` bounds
+    so one cycle cannot produce runaway output or hang indefinitely.
 
     Args:
         settings: Loaded settings containing global and per-role credentials.
@@ -192,19 +194,32 @@ def create_chat_model(settings: Settings, role: str) -> Any:
         RuntimeError: If the selected provider integration is not installed.
     """
     provider, model, api_key = settings.model_config(role)
+    planner_limits: dict[str, Any] = {}
+    if role.lower() == "planner":
+        planner_limits = {
+            "max_tokens": settings.planner_max_tokens,
+            "timeout": settings.planner_timeout_seconds,
+        }
     try:
         if provider == "openai":
             from langchain_openai import ChatOpenAI
             base_url = (settings.base_url_for(role) or "").strip()
+            kwargs: dict[str, Any] = {
+                "model": model, "api_key": api_key, "temperature": 0, **planner_limits,
+            }
             if base_url:
-                return ChatOpenAI(model=model, api_key=api_key, base_url=base_url, temperature=0)
-            return ChatOpenAI(model=model, api_key=api_key, temperature=0)
+                kwargs["base_url"] = base_url
+            return ChatOpenAI(**kwargs)
         if provider == "anthropic":
             from langchain_anthropic import ChatAnthropic
-            return ChatAnthropic(model=model, api_key=api_key, temperature=0)
+            return ChatAnthropic(model=model, api_key=api_key, temperature=0, **planner_limits)
         if provider == "google_genai":
             from langchain_google_genai import ChatGoogleGenerativeAI
-            return ChatGoogleGenerativeAI(model=model, google_api_key=api_key, temperature=0)
+            google_limits = dict(planner_limits)
+            if "max_tokens" in google_limits:
+                google_limits["max_output_tokens"] = google_limits.pop("max_tokens")
+            return ChatGoogleGenerativeAI(
+                model=model, google_api_key=api_key, temperature=0, **google_limits)
     except ImportError as exc:
         raise RuntimeError(f"The {provider} provider integration is not installed") from exc
     raise SettingsError(f"Unsupported provider: {provider}")
@@ -292,7 +307,8 @@ def _run_application(
         already_explored = AlreadyExplored()
         planner = Planner(planner_llm, asset_graph, exploration_graph, scope,
                           initial_objective=task, target_url=target_url, metrics=metrics,
-                          already_explored=already_explored)
+                          already_explored=already_explored,
+                          timeout_seconds=settings.planner_timeout_seconds)
         fatal_event = threading.Event()
 
         def worker_factory(_: Any) -> Worker:
