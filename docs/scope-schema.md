@@ -56,10 +56,10 @@ sandbox_network:
   # mode: internal_lab
   # lab_network_name: artex-lab
   # lab_target_services: [juice-shop]
-  # Scoped egress requires public domain rules and an external enforcement adapter:
-  # (replace targets.allowed so it contains only public domain rules)
+  # Scoped egress requires public domain rules only; the opt-in Docker Compose
+  # `egress` profile generates the Squid allowlist from targets.allowed:
   # mode: scoped_egress
-  # egress_allowlist: ["*.example-target.com"]
+  # egress_allowlist: ["*.example-target.com"]  # optional; must exactly match targets.allowed
 
 escalation:
   on_circuit_breaker_trip: "pause_and_notify"
@@ -93,7 +93,7 @@ Ketiganya divalidasi saat scope dimuat. Snapshot `http_policy` bersama `targets.
 ### `sandbox_network`
 - `mode: none` (default) menjalankan worker dengan `--network none`.
 - `mode: internal_lab` hanya menerima Docker bridge bernama yang terbukti memiliki `Internal=true`; semua service yang terhubung diperiksa dan harus tercantum sebagai `lab_target_services` atau worker sandbox ARTEX. Orkestrator tidak boleh terhubung ke jaringan lab.
-- `mode: scoped_egress` hanya menerima rules `targets.allowed` bertipe domain/host publik. Literal private, loopback, link-local, reserved, metadata, localhost, `.local`, dan `.internal` ditolak. `egress_allowlist`, bila diisi, harus persis cocok dengan rules `targets.allowed`. **Runtime saat ini belum menyediakan proxy/firewall allowlist**; `sandbox_manager.py` menolak mode ini dengan pesan fail-closed. Jangan menggantinya dengan Docker bridge biasa. Integrasikan dan verifikasi proxy/firewall khusus sebelum mengaktifkannya.
+- `mode: scoped_egress` hanya menerima rules `targets.allowed` bertipe domain/host publik. Literal private, loopback, link-local, reserved, metadata, localhost, `.local`, dan `.internal` ditolak. `egress_allowlist`, bila diisi, harus persis cocok dengan rules `targets.allowed`. Runtime-nya memakai Docker Compose profile `egress`: service `egress-config` memvalidasi `scope.yaml` dan menghasilkan `config/generated/squid.conf`, lalu `egress-proxy` (Squid) berjalan di network internal `artex-egress` (khusus worker) dan `artex-egress-outbound` (akses keluar hanya untuk proxy). Worker menerima `HTTP_PROXY`/`HTTPS_PROXY=http://egress-proxy:3128`. Sebelum eksekusi, `sandbox_manager.py` memverifikasi bahwa network `artex-egress` bertipe internal, proxy berjalan, dan isi konfigurasi Squid persis cocok dengan allowlist scope; bila salah satu gagal, eksekusi ditolak (fail-closed). Jangan menggantinya dengan Docker bridge biasa.
 - `deny_host_network: true`: wajib untuk semua mode. Host networking selalu ditolak. Jaringan lab hanya untuk target lokal yang disebut eksplisit dan internal; jangan publikasikan port target.
 - `HOST_TOOLS_SDK_PATH`: variabel `.env` opsional untuk menunjukkan path absolut SDK yang terlihat oleh Docker daemon saat orchestrator berjalan di Docker/Docker-in-Docker. Eksekusi lokal menggunakan resolusi path repository via `pathlib`.
 

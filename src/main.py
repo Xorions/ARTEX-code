@@ -157,9 +157,6 @@ def prepare_run_scope(scope: dict[str, Any], target_filter: str | None = None,
         result["targets"]["allowed"] = [{"type": target_type, "value": candidate}]
     if network_profile is not None:
         current = result["sandbox_network"].get("mode", "none")
-        if network_profile == "scoped_egress":
-            raise ScopeConfigurationError(
-                "scoped_egress requires a verified allowlist-enforcing proxy/firewall runtime")
         if network_profile == current:
             return result
         if network_profile == "none" and current == "internal_lab":
@@ -278,11 +275,6 @@ def _run_application(
         scope = load_scope(scope_path)
     except (ScopeConfigurationError, OSError, ValueError) as exc:
         LOGGER.error("Startup rejected: %s", exc)
-        return 2
-    if scope["sandbox_network"].get("mode", "none") == "scoped_egress":
-        LOGGER.error(
-            "Startup rejected: scoped_egress requires an allowlist-enforcing proxy/firewall adapter; "
-            "this build has no adapter and will not use a plain Docker bridge")
         return 2
     try:
         scope = prepare_run_scope(scope, target_filter, network_profile)

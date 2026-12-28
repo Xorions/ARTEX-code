@@ -52,7 +52,54 @@ services:
     networks: [artex-lab]
     restart: unless-stopped
 
+  # Opt-in external egress mode. Start with:
+  #   docker compose --profile egress up -d egress-proxy
+  # This one-shot job validates config/scope.yaml and renders the Squid
+  # allowlist configuration before the proxy starts.
+  egress-config:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: artex-lite-orchestrator:latest
+    profiles: [egress]
+    network_mode: none
+    volumes:
+      - ./config/scope.yaml:/app/config/scope.yaml:ro
+      - ./docs:/app/docs:ro
+      - ./config/generated:/out
+    command: ["python", "-m", "src.harness.egress_proxy",
+              "--scope", "/app/config/scope.yaml",
+              "--output", "/out/squid.conf"]
+    restart: "no"
+
+  # Squid is dual-homed: workers reach it only on the internal artex-egress
+  # network, while it reaches external targets through artex-egress-outbound.
+  # No ports are published to the host.
+  egress-proxy:
+    image: ubuntu/squid:latest
+    profiles: [egress]
+    depends_on:
+      egress-config:
+        condition: service_completed_successfully
+    networks:
+      - artex-egress
+      - artex-egress-outbound
+    volumes:
+      - ./config/generated/squid.conf:/etc/squid/squid.conf:ro
+    labels:
+      - artex.role=egress-proxy
+    security_opt:
+      - no-new-privileges:true
+    command: ["squid", "-N", "-f", "/etc/squid/squid.conf"]
+    restart: unless-stopped
+
 networks:
   artex-lab:
     name: artex-lab
     internal: true
+  artex-egress:
+    name: artex-egress
+    internal: true
+  artex-egress-outbound:
+    name: artex-egress-outbound
+    driver: bridge

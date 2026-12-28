@@ -389,7 +389,31 @@ def test_start_rejects_network_profile_widening(tmp_path: Path) -> None:
     _, settings = _project(tmp_path, scope)
     with TestClient(create_app(settings, tmp_path)) as client:
         response = client.post("/api/runs/start", json={"dry_run": True, "network_profile": "internal_lab"})
+        egress = client.post("/api/runs/start", json={"dry_run": True, "network_profile": "scoped_egress"})
     assert response.status_code == 422
+    assert egress.status_code == 422
+
+
+def test_start_accepts_scoped_egress_scope_for_proxy_runtime(tmp_path: Path) -> None:
+    scope = _scope()
+    scope["targets"] = {"allowed": [{"type": "domain", "value": "api.example.com"}], "denied": []}
+    scope["sandbox_network"] = {
+        "mode": "scoped_egress", "egress_allowlist": [], "deny_host_network": True,
+    }
+    _, settings = _project(tmp_path, scope)
+    called = threading.Event()
+    captured: dict[str, Any] = {}
+
+    def run(_settings: Settings, **kwargs: Any) -> int:
+        captured.update(kwargs)
+        called.set()
+        return 0
+
+    with TestClient(create_app(settings, tmp_path, run_func=run)) as client:
+        response = client.post("/api/runs/start", json={"dry_run": True})
+        assert called.wait(timeout=2)
+    assert response.status_code == 202
+    assert captured["network_profile"] is None
 
 
 @pytest.mark.parametrize("target", [

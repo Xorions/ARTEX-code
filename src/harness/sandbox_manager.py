@@ -10,8 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
+from src.harness.egress_proxy import render_squid_config
 from src.harness.guardrails import (
     DockerNetworkState,
+    EGRESS_NETWORK_NAME,
+    EGRESS_PROXY_CONFIG_PATH,
+    EGRESS_PROXY_SERVICE,
+    EGRESS_PROXY_URL,
     validate_http_policy,
     validate_sandbox_network_policy,
     validate_network,
@@ -83,20 +88,19 @@ class SandboxManager:
 
     def network_state(self, network_policy: dict[str, Any] | None = None,
                       targets: dict[str, Any] | None = None) -> DockerNetworkState:
-        """Inspect and validate none/internal-lab modes; reject unenforced egress.
+        """Inspect and validate none, internal-lab, and scoped-egress modes.
 
         Lab networks must use Docker's internal bridge mode and may contain only
         the explicitly named Compose target services plus ARTEX sandbox workers.
-        Scoped egress requires a dedicated allowlist-enforcing proxy/firewall
-        provider, which is not available in the base runtime; it fails closed.
+        Scoped egress requires the dedicated internal ``artex-egress`` bridge,
+        a running allowlist-enforcing proxy attached to it, and a generated proxy
+        config that exactly matches the current scope allowlist. Any failed
+        verification fails closed instead of falling back to an open bridge.
         """
         policy = validate_sandbox_network_policy(network_policy or {
             "mode": "none", "deny_host_network": True, "egress_allowlist": []}, targets)
         if policy["mode"] == "scoped_egress":
-            validate_sandbox_network_policy(network_policy, targets)
-            raise RuntimeError(
-                "scoped_egress unavailable: this build has no allowlist-enforcing proxy/firewall adapter; "
-                "plain Docker bridge networking is not permitted")
+            return self._scoped_egress_network_state(policy, targets)
         if policy["mode"] == "none":
             completed = subprocess.run([self.docker_binary, "network", "inspect", "none"],
                                    capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -260,6 +264,118 @@ class SandboxManager:
             raise RuntimeError(reason)
         return state
 
+    def _scoped_egress_network_state(self, policy: dict[str, Any],
+                                     targets: Any) -> DockerNetworkState:
+        """Verify the internal egress network, proxy container, and generated allowlist."""
+        if not isinstance(targets, dict):
+            raise RuntimeError("scoped_egress requires target scope for proxy verification")
+        expected_config = render_squid_config({"sandbox_network": policy, "targets": targets})
+        completed = subprocess.run(
+            [self.docker_binary, "network", "inspect", EGRESS_NETWORK_NAME],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, check=False)
+        if completed.returncode != 0:
+            detail = (completed.stderr or "").strip() or (completed.stdout or "").strip()
+            raise RuntimeError(f"Unable to inspect configured Docker egress network: {detail}")
+        try:
+            networks = json.loads(completed.stdout)
+            if not isinstance(networks, list) or not networks or not isinstance(networks[0], dict):
+                raise ValueError("expected a non-empty Docker network object list")
+            network = networks[0]
+        except (json.JSONDecodeError, IndexError, TypeError, ValueError) as exc:
+            raise RuntimeError(f"Docker returned an invalid egress-network inspection: {exc}") from exc
+        if (network.get("Name") != EGRESS_NETWORK_NAME
+                or network.get("Driver") != "bridge"
+                or network.get("Internal") is not True):
+            raise RuntimeError(
+                "Egress network must be the dedicated internal Docker bridge so workers cannot bypass the proxy")
+        container_entries = network.get("Containers") or {}
+        if not isinstance(container_entries, dict):
+            raise RuntimeError("Docker egress network returned an invalid Containers mapping")
+        connected_services: list[str] = []
+        connected_container_details: list[str] = []
+        proxy_container_id: str | None = None
+        for container_id in container_entries:
+            inspect = subprocess.run(
+                [self.docker_binary, "inspect", container_id],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=10, check=False)
+            if inspect.returncode != 0:
+                detail = (inspect.stderr or "").strip() or (inspect.stdout or "").strip()
+                raise RuntimeError(
+                    "Unable to verify a container attached to the egress network "
+                    f"(container_id={container_id}): {detail or 'Docker inspect failed'}")
+            try:
+                details = json.loads(inspect.stdout)
+                if not isinstance(details, list) or not details or not isinstance(details[0], dict):
+                    raise ValueError("expected a non-empty Docker inspect object list")
+                container = details[0]
+                config = container.get("Config")
+                labels = config.get("Labels") if isinstance(config, dict) else None
+                if labels is None:
+                    labels = {}
+                if not isinstance(labels, dict) or any(not isinstance(key, str) for key in labels):
+                    raise ValueError("Config.Labels must be a mapping with string keys")
+                for trusted_key in ("com.docker.compose.service", "artex.role"):
+                    if trusted_key in labels and not isinstance(labels[trusted_key], str):
+                        raise ValueError(f"Config.Labels[{trusted_key!r}] must be a string")
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    f"Docker returned invalid labels for an egress-network container: {exc}") from exc
+            service = labels.get("com.docker.compose.service")
+            role = labels.get("artex.role")
+            container_name = str(container.get("Name", ""))
+            if role == "egress-proxy" or service == EGRESS_PROXY_SERVICE:
+                mapped_service = EGRESS_PROXY_SERVICE
+                if proxy_container_id is not None:
+                    raise RuntimeError("Multiple egress proxy containers are attached to the egress network")
+                proxy_container_id = container_id
+                container_state = container.get("State")
+                if not isinstance(container_state, dict) or container_state.get("Running") is not True:
+                    raise RuntimeError("The egress proxy container is not running")
+            elif role == "sandbox":
+                mapped_service = "artex-sandbox"
+            else:
+                label_text = json.dumps(labels, ensure_ascii=True, sort_keys=True)
+                raise RuntimeError(
+                    "Unrecognized container attached to the egress network: "
+                    f"container={container_name or container_id}, labels={label_text}")
+            connected_services.append(mapped_service)
+            connected_container_details.append(
+                f"container={container_name or container_id}, service={mapped_service}, "
+                f"labels={json.dumps(labels, ensure_ascii=True, sort_keys=True)}")
+        if proxy_container_id is None:
+            raise RuntimeError(
+                "The allowlist-enforcing egress proxy is not attached to the egress network")
+        exec_completed = subprocess.run(
+            [self.docker_binary, "exec", proxy_container_id, "cat", EGRESS_PROXY_CONFIG_PATH],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, check=False)
+        if exec_completed.returncode != 0:
+            detail = (exec_completed.stderr or "").strip() or (exec_completed.stdout or "").strip()
+            raise RuntimeError(f"Unable to verify egress proxy allowlist configuration: {detail}")
+        actual_config = (exec_completed.stdout or "").replace("\r\n", "\n").strip()
+        if actual_config != expected_config.replace("\r\n", "\n").strip():
+            raise RuntimeError(
+                "Egress proxy allowlist configuration does not match the current scope; "
+                "regenerate the egress config and restart the egress profile")
+        allowlist = [
+            str(rule["value"]).strip().lower().rstrip(".")
+            for rule in targets.get("allowed", [])
+            if isinstance(rule, dict) and rule.get("type") == "domain" and isinstance(rule.get("value"), str)
+        ]
+        state = DockerNetworkState(
+            network_mode="scoped_egress", deny_host_network=True,
+            egress_allowlist=tuple(allowlist), policy_enforced=True,
+            internal=True, network_name=EGRESS_NETWORK_NAME,
+            connected_services=tuple(connected_services),
+            connected_container_details=tuple(connected_container_details),
+            proxy_url=EGRESS_PROXY_URL)
+        allowed_actual, reason = validate_network({"sandbox_network": policy, "targets": targets}, state)
+        if not allowed_actual:
+            raise RuntimeError(reason)
+        return state
+
     @staticmethod
     def _compose_service_from_container_name(name: str, allowed_services: list[str]) -> str | None:
         """Recognize an unlabeled Compose target only by its exact service-name pattern."""
@@ -305,6 +421,8 @@ class SandboxManager:
             script_source = script
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
+        actual_network: DockerNetworkState | None = None
+        targets: Any = None
         if constraints is not None:
             policy = constraints.get("http_policy")
             targets = constraints.get("targets")
@@ -318,7 +436,8 @@ class SandboxManager:
                 raise ValueError("constraints.targets must contain allowed and denied lists")
             try:
                 actual_network = self.network_state(network_policy, targets)
-                permitted, reason = validate_network({"sandbox_network": network_policy}, actual_network)
+                permitted, reason = validate_network(
+                    {"sandbox_network": network_policy, "targets": targets}, actual_network)
                 if not permitted:
                     raise SandboxNetworkStateError(f"Docker network rejected by scope: {reason}")
             except SandboxNetworkStateError:
@@ -330,7 +449,12 @@ class SandboxManager:
                               "egress_allowlist": [], "lab_network_name": None,
                               "lab_target_services": []}
 
-        docker_network = "none" if network_policy["mode"] == "none" else network_policy["lab_network_name"]
+        if network_policy["mode"] == "none":
+            docker_network = "none"
+        elif network_policy["mode"] == "scoped_egress":
+            docker_network = EGRESS_NETWORK_NAME
+        else:
+            docker_network = network_policy["lab_network_name"]
         command = [self.docker_binary, "run", "--rm", "-i", "--network", docker_network,
                    "--memory", self.memory_limit, "--cpus", self.cpu_limit,
                    "--pids-limit", "128", "--read-only", "--cap-drop", "ALL",
@@ -341,8 +465,14 @@ class SandboxManager:
         if constraints is not None:
             snapshot = json.dumps(constraints, separators=(",", ":"), ensure_ascii=True)
             command.extend(["--env", f"ARTEX_SCOPE_SNAPSHOT={snapshot}"])
-        if network_policy["mode"] == "internal_lab":
+        if network_policy["mode"] in {"internal_lab", "scoped_egress"}:
             command.extend(["--label", "artex.role=sandbox"])
+        if network_policy["mode"] == "scoped_egress":
+            proxy_url = actual_network.proxy_url if actual_network is not None else EGRESS_PROXY_URL
+            for key, value in (("HTTP_PROXY", proxy_url), ("HTTPS_PROXY", proxy_url),
+                               ("http_proxy", proxy_url), ("https_proxy", proxy_url),
+                               ("NO_PROXY", ""), ("no_proxy", "")):
+                command.extend(["--env", f"{key}={value}"])
         command.extend([self.image, "python", "-", *extra_args])
         started = time.monotonic()
         try:

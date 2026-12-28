@@ -1,6 +1,7 @@
 """Unit coverage for scope enforcement, output parsing and sandbox setup."""
 
 import json
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,8 +9,11 @@ from types import SimpleNamespace
 import pytest
 
 from src.agents.state import ActionStatus, Intent, IntentType
+from src.harness.egress_proxy import render_squid_config
 from src.harness.guardrails import (
     DockerNetworkState,
+    EGRESS_NETWORK_NAME,
+    EGRESS_PROXY_URL,
     ScopeConfigurationError,
     evaluate_intent,
     load_scope,
@@ -149,6 +153,20 @@ def test_scoped_egress_never_accepts_unrestricted_network(scope: dict) -> None:
     scope["sandbox_network"] = {"mode": "scoped_egress", "egress_allowlist": [], "deny_host_network": True}
     valid, reason = validate_network(scope, DockerNetworkState("bridge", True, (), True))
     assert not valid and "proxy/firewall" in reason
+    verified = DockerNetworkState(
+        network_mode="scoped_egress", deny_host_network=True,
+        egress_allowlist=("api.example.com",), policy_enforced=True,
+        internal=True, network_name=EGRESS_NETWORK_NAME,
+        connected_services=("egress-proxy",), proxy_url=EGRESS_PROXY_URL)
+    assert validate_network(scope, verified)[0]
+    assert not validate_network(scope, replace(verified, internal=False))[0]
+    assert not validate_network(scope, replace(verified, proxy_url=None))[0]
+    assert not validate_network(scope, replace(verified, policy_enforced=False))[0]
+    assert not validate_network(scope, replace(verified, network_name="artex-lab"))[0]
+    assert not validate_network(scope, replace(verified, connected_services=("artex-sandbox",)))[0]
+    assert not validate_network(scope, replace(verified, connected_services=("egress-proxy", "extra")))[0]
+    assert not validate_network(scope, replace(verified, egress_allowlist=()))[0]
+    assert not validate_network(scope, replace(verified, egress_allowlist=("evil.example.com",)))[0]
 
 
 def test_scope_loader_requires_authorization_dates_and_secure_network(tmp_path: Path, scope: dict) -> None:
@@ -597,5 +615,114 @@ def test_scoped_egress_manager_fails_closed_without_proxy(monkeypatch: pytest.Mo
     manager = SandboxManager(host_tools_sdk_path=sdk_path)
     policy = {"mode": "scoped_egress", "egress_allowlist": [], "deny_host_network": True}
     targets = {"allowed": [{"type": "domain", "value": "example.com"}], "denied": []}
-    with pytest.raises(RuntimeError, match="allowlist-enforcing proxy/firewall adapter"):
+    monkeypatch.setattr(
+        "src.harness.sandbox_manager.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=1, stderr="Error response from daemon: network artex-egress not found", stdout=""))
+    with pytest.raises(RuntimeError, match="Unable to inspect configured Docker egress network"):
         manager.network_state(policy, targets)
+
+
+def test_sandbox_manager_verifies_egress_proxy_and_injects_proxy_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    script = tmp_path / "worker.py"
+    script.write_text("print('egress')", encoding="utf-8")
+    sdk_path = Path(__file__).resolve().parents[1] / "sandbox_env" / "tools_sdk"
+    manager = SandboxManager(host_tools_sdk_path=sdk_path)
+    policy = {"mode": "scoped_egress", "egress_allowlist": [], "deny_host_network": True}
+    targets = {"allowed": [{"type": "domain", "value": "api.example.com"}], "denied": []}
+    expected_config = render_squid_config({"sandbox_network": policy, "targets": targets})
+    observed: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        observed.append(command)
+        if command[1:3] == ["network", "inspect"]:
+            assert command[3] == EGRESS_NETWORK_NAME
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+                "Name": EGRESS_NETWORK_NAME, "Driver": "bridge", "Internal": True,
+                "Containers": {"proxy-id": {}},
+            }]))
+        if command[1] == "inspect":
+            assert command[2] == "proxy-id"
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+                "Name": "/artex-egress-proxy-1",
+                "State": {"Running": True},
+                "Config": {"Labels": {
+                    "artex.role": "egress-proxy",
+                    "com.docker.compose.service": "egress-proxy",
+                }},
+            }]))
+        if command[1:3] == ["exec", "proxy-id"]:
+            assert command[3:] == ["cat", "/etc/squid/squid.conf"]
+            return SimpleNamespace(returncode=0, stderr="", stdout=expected_config)
+        return SimpleNamespace(returncode=0, stderr="", stdout="ok")
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    state = manager.network_state(policy, targets)
+    assert state.network_mode == "scoped_egress"
+    assert state.internal is True
+    assert state.proxy_url == EGRESS_PROXY_URL
+    assert state.connected_services == ("egress-proxy",)
+    constraints = {
+        "http_policy": {"allowed_methods": ["GET"], "follow_redirects": False, "max_redirects": 0},
+        "targets": targets, "sandbox_network": policy,
+    }
+    result = manager.run_script(script, constraints=constraints)
+    assert result.returncode == 0
+    launch = observed[-1]
+    assert launch[launch.index("--network") + 1] == EGRESS_NETWORK_NAME
+    assert launch[launch.index("--label") + 1] == "artex.role=sandbox"
+    env_args = [launch[index + 1] for index, item in enumerate(launch) if item == "--env"]
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        assert f"{key}={EGRESS_PROXY_URL}" in env_args
+    assert "NO_PROXY=" in env_args and "no_proxy=" in env_args
+
+
+def test_sandbox_manager_rejects_egress_proxy_config_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(command, **kwargs):
+        if command[1:3] == ["network", "inspect"]:
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+                "Name": EGRESS_NETWORK_NAME, "Driver": "bridge", "Internal": True,
+                "Containers": {"proxy-id": {}},
+            }]))
+        if command[1] == "inspect":
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+                "Name": "/artex-egress-proxy-1", "State": {"Running": True},
+                "Config": {"Labels": {"artex.role": "egress-proxy"}},
+            }]))
+        if command[1:3] == ["exec", "proxy-id"]:
+            return SimpleNamespace(returncode=0, stderr="", stdout="http_access allow all\n")
+        return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+    monkeypatch.setattr("src.harness.sandbox_manager.subprocess.run", fake_run)
+    policy = {"mode": "scoped_egress", "egress_allowlist": [], "deny_host_network": True}
+    targets = {"allowed": [{"type": "domain", "value": "api.example.com"}], "denied": []}
+    with pytest.raises(RuntimeError, match="does not match the current scope"):
+        SandboxManager().network_state(policy, targets)
+
+
+def test_sandbox_manager_rejects_non_internal_egress_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "src.harness.sandbox_manager.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+            "Name": EGRESS_NETWORK_NAME, "Driver": "bridge", "Internal": False,
+            "Containers": {"proxy-id": {}},
+        }])))
+    policy = {"mode": "scoped_egress", "egress_allowlist": [], "deny_host_network": True}
+    targets = {"allowed": [{"type": "domain", "value": "api.example.com"}], "denied": []}
+    with pytest.raises(RuntimeError, match="dedicated internal Docker bridge"):
+        SandboxManager().network_state(policy, targets)
+
+
+def test_sandbox_manager_rejects_egress_network_without_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "src.harness.sandbox_manager.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([{
+            "Name": EGRESS_NETWORK_NAME, "Driver": "bridge", "Internal": True,
+            "Containers": {},
+        }])))
+    policy = {"mode": "scoped_egress", "egress_allowlist": [], "deny_host_network": True}
+    targets = {"allowed": [{"type": "domain", "value": "api.example.com"}], "denied": []}
+    with pytest.raises(RuntimeError, match="not attached to the egress network"):
+        SandboxManager().network_state(policy, targets)
