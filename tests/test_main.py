@@ -364,17 +364,19 @@ def test_startup_fails_closed_when_scope_file_is_missing(tmp_path: Path) -> None
     assert not (tmp_path / "memory.sqlite").exists()
 
 
-def test_startup_fails_closed_for_scoped_egress_without_proxy_adapter(tmp_path: Path) -> None:
+def test_dry_run_accepts_scoped_egress_scope_for_verified_proxy_runtime(tmp_path: Path) -> None:
     scope = _scope()
     scope["targets"] = {"allowed": [{"type": "domain", "value": "api.example.com"}], "denied": []}
     scope["sandbox_network"] = {
         "mode": "scoped_egress", "egress_allowlist": [], "deny_host_network": True,
     }
     scope_path = _write_valid_scope(tmp_path, scope)
-    database_path = tmp_path / "not-created.sqlite"
-    assert run_application(_settings(scope_path, database_path), dry_run=True,
-                           storage_factory=pytest.fail) == 2
-    assert not database_path.exists()
+    database_path = tmp_path / "egress-dry-run.sqlite"
+    assert run_application(_settings(scope_path, database_path), dry_run=True) == 0
+    assert database_path.exists()
+    with SQLiteStorage(database_path) as storage:
+        graph = AssetGraph(storage)
+        assert {attrs["value"] for _, attrs in graph.graph.nodes(data=True)} == {"api.example.com"}
 
 
 def test_seed_nodes_include_every_allowed_target_and_metadata(tmp_path: Path) -> None:

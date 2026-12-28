@@ -139,12 +139,43 @@ See [`docs/architecture.md`](docs/architecture.md), [`docs/state-contract.md`](d
 
 - Scope is validated before seeds, models, or sandbox work are initialized. Denied targets and actions always take precedence over allowed rules.
 - The default worker network is Docker `none`. Optional local-lab mode requires a named Docker internal network and explicitly listed target services; host networking is rejected.
-- `scoped_egress` is validated but unavailable until an allowlist-enforcing proxy/firewall runtime is installed; it fails closed instead of using an unrestricted bridge.
+- `scoped_egress` is enforced only through the opt-in Compose `egress` profile: workers join the internal `artex-egress` network with `HTTP_PROXY`/`HTTPS_PROXY` pointing at the Squid `egress-proxy`. Its allowlist is generated from `config/scope.yaml`; the orchestrator verifies the internal network, running proxy, and exact generated config before launch and fails closed when any check is missing or mismatched instead of using an unrestricted bridge.
 - HTTP methods and redirects are constrained by `http_policy`. Each redirect hop is checked against allowed and denied targets.
 - Sandbox output is truncated before it enters model context. Retries are bounded, and three identical consecutive error signatures block the Intent.
 - Findings require an existing source ActionLog; model output alone cannot create a Finding.
 
-For a local-only test target, Compose provides the opt-in Juice Shop service on an internal network. Configure matching authorized targets and explicit `sandbox_network.mode: internal_lab` settings before use; the service is not exposed through published ports.
+### Local lab mode (default)
+
+The default `config/scope.yaml` and `artex-lab` network stay unchanged: `artex-lab` is `internal: true`, and only the opt-in `juice-shop` service attaches to it. No target ports are published.
+
+```powershell
+# Start the isolated local lab target.
+docker compose --profile lab up -d juice-shop
+
+# Validate then run against the local lab scope (internal_lab / artex-lab).
+uv run python -m src.main --dry-run
+uv run python -m src.main --max-iterations 10
+```
+
+### External egress mode (`scoped_egress`)
+
+> **Written authorization required.** Only assess external or production targets when you have explicit written authorization covering every target domain and the engagement date window. `scoped_egress` is a network safety control, not legal permission; point `authorization_ref` at the signed authorization file and keep `actions.allowed`/`actions.denied` and `http_policy` conservative.
+
+1. Edit `config/scope.yaml`: set `sandbox_network.mode: scoped_egress`, replace `targets.allowed` with public domain rules only (for example `*.example.com`; private IPs/CIDRs, localhost, `.local`, `.internal`, and metadata addresses are rejected), keep `deny_host_network: true`, and optionally set `egress_allowlist` to exactly the same domain rules.
+2. Start the allowlist-enforcing proxy. `egress-config` validates `scope.yaml` and writes `config/generated/squid.conf`; `egress-proxy` (Squid) then runs on the internal `artex-egress` network (reachable by workers) and `artex-egress-outbound` (external egress for the proxy only):
+
+   ```powershell
+   docker compose --profile egress up -d egress-proxy
+   ```
+
+3. After changing the allowlist in `scope.yaml`, regenerate the generated config and restart the proxy:
+
+   ```powershell
+   docker compose --profile egress run --rm egress-config
+   docker compose --profile egress restart egress-proxy
+   ```
+
+4. Run ARTEX-Lite as usual, for example `uv run python -m src.main --dry-run` followed by a bounded run. Each sandbox worker is launched on `--network artex-egress` with `HTTP_PROXY`/`HTTPS_PROXY=http://egress-proxy:3128`; because `artex-egress` is internal, workers have no direct external route. `SandboxManager` verifies the internal network, running proxy, and exact generated Squid config match the active scope before every launch, failing closed otherwise. Keep running the orchestrator on the host (as in Quick start) so its LLM API calls are not confined to the internal lab network.
 
 ## Usage
 

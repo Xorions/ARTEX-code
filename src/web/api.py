@@ -781,9 +781,11 @@ def create_app(settings: Settings | None = None, project_root: str | Path | None
             temp_path.write_text(yaml.safe_dump(scope, sort_keys=False, allow_unicode=True), encoding="utf-8")
             validated = load_scope(temp_path)
             if validated["sandbox_network"].get("mode", "none") == "scoped_egress":
-                # Schema validation is not a runtime firewall; saving is allowed,
-                # but no run can start until an enforcement adapter exists.
-                LOGGER.warning("Saved scoped_egress policy; execution remains disabled without an adapter")
+                # Schema validation is not a runtime firewall; execution still
+                # verifies the internal egress proxy and generated allowlist.
+                LOGGER.warning(
+                    "Saved scoped_egress policy; regenerate and restart the egress profile "
+                    "before starting a run")
             os.replace(temp_path, path)
         except (ScopeConfigurationError, OSError, ValueError, yaml.YAMLError) as exc:
             try:
@@ -907,9 +909,6 @@ def create_app(settings: Settings | None = None, project_root: str | Path | None
     def start_run(request: StartRunRequest) -> dict[str, Any]:
         """Validate the live scope and start a cooperative background run."""
         scope = validated_scope()
-        if scope["sandbox_network"].get("mode", "none") == "scoped_egress":
-            raise HTTPException(status_code=409,
-                                detail="scoped_egress has no allowlist-enforcing proxy/firewall adapter")
         target_host, target_url = None, None
         if request.target is not None:
             try:

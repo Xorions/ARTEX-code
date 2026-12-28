@@ -57,7 +57,7 @@ Status per 2026-12-18: Fase 0–8 telah diimplementasikan; desain kontrak data &
 ## Fase 7 — Usability & Extensibility
 - [x] Bind-mount `sandbox_env/tools_sdk/` read-only agar modul SDK baru dapat digunakan tanpa rebuild image
 - [x] Resolusi path lokal lintas Windows/Linux dan override `HOST_TOOLS_SDK_PATH` untuk Docker-in-Docker
-- [x] Profil jaringan `none`, `internal_lab`, dan `scoped_egress` tervalidasi; scoped egress ditolak sampai proxy/firewall allowlist tersedia
+- [x] Profil jaringan `none`, `internal_lab`, dan `scoped_egress` tervalidasi; scoped egress memakai profile Compose `egress` dengan proxy Squid allowlist yang di-generate dari `scope.yaml`
 - [x] Onboarding idempotent `--init` dan skrip `setup.ps1`
 - [x] Test untuk bind mount, resolusi path, validasi target scoped egress, dan idempotensi init
 

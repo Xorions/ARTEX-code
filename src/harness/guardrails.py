@@ -19,6 +19,12 @@ class ScopeConfigurationError(ValueError):
 
 HTTP_METHODS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
 
+EGRESS_NETWORK_NAME = "artex-egress"
+EGRESS_PROXY_SERVICE = "egress-proxy"
+EGRESS_PROXY_PORT = 3128
+EGRESS_PROXY_URL = f"http://{EGRESS_PROXY_SERVICE}:{EGRESS_PROXY_PORT}"
+EGRESS_PROXY_CONFIG_PATH = "/etc/squid/squid.conf"
+
 
 def validate_http_policy(policy: Any) -> dict[str, Any]:
     """Validate and normalize the HTTP method and redirect policy."""
@@ -139,6 +145,7 @@ class DockerNetworkState:
     lab_subnets: tuple[str, ...] = ()
     lab_service_ips: tuple[tuple[str, str], ...] = ()
     connected_container_details: tuple[str, ...] = ()
+    proxy_url: str | None = None
 
     @classmethod
     def from_mapping(cls, config: dict[str, Any]) -> "DockerNetworkState":
@@ -146,6 +153,7 @@ class DockerNetworkState:
         allowlist = config.get("egress_allowlist", ())
         valid_allowlist = isinstance(allowlist, (list, tuple)) and all(isinstance(item, str) for item in allowlist)
         service_ips = config.get("lab_service_ips") or ()
+        proxy_url = config.get("proxy_url")
         return cls(network_mode=str(config.get("network_mode", "")),
                    deny_host_network=config.get("deny_host_network") is True,
                    egress_allowlist=tuple(allowlist) if valid_allowlist else ("<invalid>",),
@@ -156,7 +164,8 @@ class DockerNetworkState:
                    lab_subnets=tuple(config.get("lab_subnets", ())),
                    lab_service_ips=tuple(tuple(item) for item in service_ips
                                          if isinstance(item, (list, tuple)) and len(item) == 2),
-                   connected_container_details=tuple(config.get("connected_container_details", ())))
+                   connected_container_details=tuple(config.get("connected_container_details", ())),
+                   proxy_url=proxy_url if isinstance(proxy_url, str) and proxy_url else None)
 
 
 @dataclass(frozen=True)
@@ -322,8 +331,43 @@ def validate_network(scope: dict[str, Any], actual: DockerNetworkState | dict[st
             return False, "network_mode=none cannot provide the declared egress allowlist"
         return True, "Docker network is isolated (no egress)"
     if policy["mode"] == "scoped_egress":
-        return False, ("scoped_egress is fail-closed: this build has no allowlist-enforcing "
-                       "proxy/firewall adapter")
+        if state.network_mode != "scoped_egress":
+            return False, ("Sandbox is not attached to the validated internal egress "
+                           "proxy/firewall network")
+        if not state.internal:
+            return False, ("Docker egress network must be internal so workers cannot bypass "
+                           "the allowlist-enforcing proxy/firewall")
+        if state.network_name != EGRESS_NETWORK_NAME:
+            return False, "Docker egress network name does not match scope"
+        if not state.policy_enforced:
+            return False, "Docker egress proxy enforcement was not validated"
+        if state.proxy_url != EGRESS_PROXY_URL:
+            return False, "Docker egress proxy endpoint was not verified"
+        permitted_services = {EGRESS_PROXY_SERVICE, "artex-sandbox"}
+        connected_services = set(state.connected_services)
+        if EGRESS_PROXY_SERVICE not in connected_services:
+            return False, "The allowlist-enforcing egress proxy is not attached to the egress network"
+        if not connected_services.issubset(permitted_services):
+            out_of_scope = sorted(connected_services - permitted_services)
+            details = [detail for detail in state.connected_container_details
+                       if any(f"service={service}" in detail for service in out_of_scope)]
+            detail_text = "; ".join(details) if details else ", ".join(out_of_scope)
+            return False, ("An out-of-scope service is attached to the egress network: "
+                           f"{detail_text}")
+        allowed_domains = {
+            str(rule["value"]).strip().lower().rstrip(".")
+            for rule in scope.get("targets", {}).get("allowed", [])
+            if isinstance(rule, dict) and rule.get("type") == "domain"
+            and isinstance(rule.get("value"), str)
+        }
+        expected = ({item.strip().lower().rstrip(".") for item in policy["egress_allowlist"]}
+                    if policy["egress_allowlist"] else allowed_domains)
+        observed = {item.strip().lower().rstrip(".") for item in state.egress_allowlist}
+        if not expected:
+            return False, "Docker egress allowlist has no scope-allowed domains"
+        if observed != expected:
+            return False, "Docker egress allowlist does not match the scope allowlist"
+        return True, "Docker egress is enforced by the verified allowlist proxy"
     if state.network_mode != "internal_lab":
         return False, "Sandbox is not attached to the validated internal lab network"
     if not state.internal:
