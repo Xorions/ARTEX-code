@@ -1,18 +1,41 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const providerNames = ["openai", "anthropic", "google_genai"];
+const providerNames = ["openrouter", "openai", "anthropic", "google_genai", "ollama"];
+const providerPresets = Object.freeze({
+  openrouter: "https://openrouter.ai/api/v1",
+  openai: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com",
+  google_genai: "https://generativelanguage.googleapis.com",
+  ollama: "http://localhost:11434/v1",
+});
+const llmRoles = ["planner", "worker"];
 const activeRunStates = new Set(["starting", "running", "stopping"]);
 let latestMemory = { assets: [], actions: [], findings: [] };
 let lastRunCompletion = null;
 let controlsInitialized = false;
 let targetInitialized = false;
+let llmSavedMasks = { planner: "", worker: "" };
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined) node.textContent = String(text);
   return node;
+}
+
+function detailMessage(detail) {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    return detail.map((item) => {
+      const location = Array.isArray(item?.loc)
+        ? item.loc.filter((part) => part !== "body" && part !== "query" && part !== "path").join(".")
+        : "";
+      const message = item?.msg || "Invalid value";
+      return location ? `${location}: ${message}` : message;
+    }).join("; ");
+  }
+  return "";
 }
 
 async function request(path, options = {}) {
@@ -22,7 +45,9 @@ async function request(path, options = {}) {
     headers: { "Content-Type": "application/json", ...headers },
   });
   const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(result.detail || `Request failed (${response.status})`);
+  if (!response.ok) {
+    throw new Error(detailMessage(result.detail) || `Request failed (${response.status})`);
+  }
   return result;
 }
 
@@ -206,6 +231,168 @@ async function saveScope() {
   }
 }
 
+function llmField(role, name) {
+  return $(`llm-${role}-${name}`);
+}
+
+function updateBaseUrlPlaceholder(role) {
+  const provider = llmField(role, "provider").value;
+  llmField(role, "base-url").placeholder = providerPresets[provider] || "Provider default";
+}
+
+function updateApiKeyPlaceholder(role, masked, clearValue = false) {
+  const input = llmField(role, "api-key");
+  if (clearValue) input.value = "";
+  if (masked) {
+    input.placeholder = `${masked} (saved — leave blank to keep)`;
+  } else if (llmField(role, "provider").value === "ollama") {
+    input.placeholder = "Optional for Ollama";
+  } else {
+    input.placeholder = "Enter API key";
+  }
+}
+
+function applyLlmConfig(config) {
+  if (!config) return;
+  llmRoles.forEach((role) => {
+    const roleConfig = config[role] || {};
+    const providerSelect = llmField(role, "provider");
+    const provider = providerNames.includes(roleConfig.provider) ? roleConfig.provider : "openai";
+    providerSelect.value = provider;
+    llmField(role, "base-url").value = roleConfig.base_url || "";
+    llmField(role, "model").value = roleConfig.model || "";
+    llmSavedMasks[role] = roleConfig.api_key || "";
+    updateApiKeyPlaceholder(role, llmSavedMasks[role], true);
+    updateBaseUrlPlaceholder(role);
+  });
+  if (config.planner_max_tokens !== undefined && config.planner_max_tokens !== null) {
+    $("planner-max-tokens").value = config.planner_max_tokens;
+  }
+  if (config.planner_timeout_seconds !== undefined && config.planner_timeout_seconds !== null) {
+    $("planner-timeout-seconds").value = config.planner_timeout_seconds;
+  }
+}
+
+async function loadLlmConfig() {
+  const message = $("llm-save-message");
+  try {
+    const config = await request("/api/llm/config");
+    applyLlmConfig(config);
+    message.textContent = "";
+    message.className = "min-h-5 text-sm text-zinc-400";
+  } catch (error) {
+    message.textContent = `Unable to load LLM settings: ${error.message}`;
+    message.className = "min-h-5 text-sm text-rose-300";
+  }
+}
+
+function readLlmRole(role) {
+  return {
+    provider: llmField(role, "provider").value,
+    base_url: llmField(role, "base-url").value.trim(),
+    model: llmField(role, "model").value.trim(),
+    api_key: llmField(role, "api-key").value.trim(),
+  };
+}
+
+function parseBoundedInteger(id, label, minimum, maximum) {
+  const raw = $(id).value.trim();
+  const value = Number(raw);
+  if (!raw || !Number.isInteger(value) || value < minimum || value > maximum) {
+    throw new Error(`${label} must be an integer between ${minimum} and ${maximum}.`);
+  }
+  return value;
+}
+
+function toggleApiKeyVisibility(role) {
+  const input = llmField(role, "api-key");
+  const button = llmField(role, "key-toggle");
+  const reveal = input.type === "password";
+  input.type = reveal ? "text" : "password";
+  button.textContent = reveal ? "Hide" : "Show";
+  button.setAttribute("aria-label", reveal ? "Hide API key" : "Show API key");
+  button.setAttribute("aria-pressed", String(reveal));
+}
+
+function renderLlmTestResult(role, result, transportError = null) {
+  const box = llmField(role, "test-result");
+  box.replaceChildren();
+  box.classList.remove("hidden");
+  if (!result) {
+    box.className = "rounded-lg border px-3 py-2 text-xs border-rose-900 bg-rose-950/40 text-rose-100";
+    box.appendChild(element("p", "font-medium", "Failed"));
+    box.appendChild(element("p", "mt-1 whitespace-pre-wrap break-words", transportError || "Connection test failed."));
+    return;
+  }
+  const ok = Boolean(result.ok);
+  const latency = Number.isFinite(Number(result.latency_ms)) ? `${Math.round(Number(result.latency_ms))} ms` : "—";
+  box.className = ok
+    ? "rounded-lg border px-3 py-2 text-xs border-emerald-900 bg-emerald-950/30 text-emerald-100"
+    : "rounded-lg border px-3 py-2 text-xs border-rose-900 bg-rose-950/40 text-rose-100";
+  box.appendChild(element("p", "font-medium", ok ? `Connected · ${latency}` : `Failed · ${latency}`));
+  if (ok) {
+    box.appendChild(element("p", "mt-1 whitespace-pre-wrap break-words", `Response: ${result.response_preview || "(empty response)"}`));
+    const usage = result.usage;
+    if (usage && typeof usage === "object") {
+      const parts = [];
+      if (usage.input_tokens !== undefined) parts.push(`${usage.input_tokens} input`);
+      if (usage.output_tokens !== undefined) parts.push(`${usage.output_tokens} output`);
+      if (usage.total_tokens !== undefined) parts.push(`${usage.total_tokens} total`);
+      box.appendChild(element("p", "mt-1 text-emerald-200/80", parts.length ? `Usage: ${parts.join(" · ")} tokens` : `Usage: ${JSON.stringify(usage)}`));
+    }
+  } else {
+    box.appendChild(element("p", "mt-1 whitespace-pre-wrap break-words", result.error || "Connection failed."));
+  }
+}
+
+async function testLlmConnection(role) {
+  const button = llmField(role, "test");
+  const box = llmField(role, "test-result");
+  const payload = { role, ...readLlmRole(role) };
+  button.disabled = true;
+  button.textContent = "Testing…";
+  box.className = "rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-300";
+  box.classList.remove("hidden");
+  box.textContent = `Testing ${role} connection…`;
+  try {
+    const result = await request("/api/llm/test", { method: "POST", body: JSON.stringify(payload) });
+    renderLlmTestResult(role, result);
+  } catch (error) {
+    renderLlmTestResult(role, null, error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Test Connection";
+  }
+}
+
+async function saveLlmSettings() {
+  const button = $("llm-save");
+  const message = $("llm-save-message");
+  try {
+    const payload = {
+      planner: readLlmRole("planner"),
+      worker: readLlmRole("worker"),
+      planner_max_tokens: parseBoundedInteger("planner-max-tokens", "Max Tokens", 256, 32768),
+      planner_timeout_seconds: parseBoundedInteger("planner-timeout-seconds", "Timeout Seconds", 5, 3600),
+    };
+    button.disabled = true;
+    button.textContent = "Saving…";
+    message.textContent = "Saving LLM settings…";
+    message.className = "min-h-5 text-sm text-zinc-400";
+    const result = await request("/api/llm/config", { method: "POST", body: JSON.stringify(payload) });
+    applyLlmConfig(result);
+    message.textContent = result.saved ? "Settings saved to .env." : "Settings saved.";
+    message.className = "min-h-5 text-sm text-emerald-300";
+    await refreshStatus();
+  } catch (error) {
+    message.textContent = `Save failed: ${error.message}`;
+    message.className = "min-h-5 text-sm text-rose-300";
+  } finally {
+    button.disabled = false;
+    button.textContent = "Save Settings";
+  }
+}
+
 async function refreshReports() {
   try {
     const result = await request("/api/reports");
@@ -239,6 +426,7 @@ function switchTab(name) {
   if (name === "assets") refreshMemory();
   if (name === "scope") loadScope();
   if (name === "reports") refreshReports();
+  if (name === "llm") loadLlmConfig();
 }
 
 function connectLogs() {
@@ -286,6 +474,17 @@ $("clear-feed").addEventListener("click", () => $("feed").replaceChildren());
 $("load-scope").addEventListener("click", loadScope);
 $("save-scope").addEventListener("click", saveScope);
 $("refresh-reports").addEventListener("click", refreshReports);
+$("llm-save").addEventListener("click", saveLlmSettings);
+llmRoles.forEach((role) => {
+  llmField(role, "provider").addEventListener("change", () => {
+    const provider = llmField(role, "provider").value;
+    llmField(role, "base-url").value = providerPresets[provider] || "";
+    updateBaseUrlPlaceholder(role);
+    updateApiKeyPlaceholder(role, llmSavedMasks[role]);
+  });
+  llmField(role, "key-toggle").addEventListener("click", () => toggleApiKeyVisibility(role));
+  llmField(role, "test").addEventListener("click", () => testLlmConnection(role));
+});
 document.querySelectorAll(".refresh-memory").forEach((button) => button.addEventListener("click", refreshMemory));
 
 refreshStatus();

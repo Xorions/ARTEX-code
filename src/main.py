@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 import yaml
-from config.settings import Settings, SettingsError
+from config.settings import PROVIDER_DEFAULT_BASE_URLS, Settings, SettingsError
 from src.agents.graph_workflow import build_workflow
 from src.agents.planner import Planner
 from src.agents.state import ActionStatus, IntentStatus
@@ -177,8 +177,10 @@ def create_chat_model(settings: Settings, role: str) -> Any:
     """Build one provider chat model using the selected role configuration.
 
     Role-specific settings (``PLANNER_*`` or ``WORKER_*``) override the global
-    LLM configuration for provider, model, API key, and OpenAI-compatible base
-    URL. Unset role values fall back to the global configuration. Planner models
+    LLM configuration for provider, model, API key, and base URL. Unset role
+    values fall back to the global configuration. OpenRouter and Ollama use the
+    OpenAI-compatible client with their preset base URLs when no explicit URL
+    is configured, and Ollama accepts a placeholder API key. Planner models
     also receive ``PLANNER_MAX_TOKENS`` and ``PLANNER_TIMEOUT_SECONDS`` bounds
     so one cycle cannot produce runaway output or hang indefinitely.
 
@@ -200,26 +202,36 @@ def create_chat_model(settings: Settings, role: str) -> Any:
             "max_tokens": settings.planner_max_tokens,
             "timeout": settings.planner_timeout_seconds,
         }
+    base_url = (settings.base_url_for(role) or "").strip()
     try:
-        if provider == "openai":
+        if provider in {"openai", "openrouter", "ollama"}:
             from langchain_openai import ChatOpenAI
-            base_url = (settings.base_url_for(role) or "").strip()
             kwargs: dict[str, Any] = {
                 "model": model, "api_key": api_key, "temperature": 0, **planner_limits,
             }
-            if base_url:
-                kwargs["base_url"] = base_url
+            if provider == "openai":
+                effective_base_url = base_url
+            else:
+                effective_base_url = base_url or PROVIDER_DEFAULT_BASE_URLS[provider]
+            if effective_base_url:
+                kwargs["base_url"] = effective_base_url
             return ChatOpenAI(**kwargs)
         if provider == "anthropic":
             from langchain_anthropic import ChatAnthropic
-            return ChatAnthropic(model=model, api_key=api_key, temperature=0, **planner_limits)
+            kwargs = {"model": model, "api_key": api_key, "temperature": 0, **planner_limits}
+            if base_url:
+                kwargs["base_url"] = base_url
+            return ChatAnthropic(**kwargs)
         if provider == "google_genai":
             from langchain_google_genai import ChatGoogleGenerativeAI
             google_limits = dict(planner_limits)
             if "max_tokens" in google_limits:
                 google_limits["max_output_tokens"] = google_limits.pop("max_tokens")
-            return ChatGoogleGenerativeAI(
-                model=model, google_api_key=api_key, temperature=0, **google_limits)
+            kwargs = {"model": model, "google_api_key": api_key, "temperature": 0, **google_limits}
+            if base_url:
+                endpoint = base_url.split("://", 1)[-1].rstrip("/")
+                kwargs["client_options"] = {"api_endpoint": endpoint}
+            return ChatGoogleGenerativeAI(**kwargs)
     except ImportError as exc:
         raise RuntimeError(f"The {provider} provider integration is not installed") from exc
     raise SettingsError(f"Unsupported provider: {provider}")
