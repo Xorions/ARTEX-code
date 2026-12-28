@@ -87,6 +87,59 @@ def test_similarity_below_threshold_is_not_dropped() -> None:
     assert state.is_duplicate_intent(different, assets) is False
 
 
+def test_same_explicit_endpoint_and_method_is_duplicate() -> None:
+    assets, asset_id, _ = _assets()
+    state = AlreadyExplored()
+    first = Intent(type=IntentType.ENUM, objective="Analyze JSON response from GET /rest/admin/application-configuration",
+                   target_asset_id=asset_id)
+    state.record_intent(first, assets, status="done")
+    duplicate = Intent(type=IntentType.ENUM, objective="Inspect configuration response on GET /rest/admin/application-configuration",
+                       target_asset_id=asset_id)
+    assert state.is_duplicate_intent(duplicate, assets) is True
+
+
+def test_different_endpoints_on_same_host_are_not_duplicates() -> None:
+    assets, asset_id, _ = _assets()
+    state = AlreadyExplored()
+    first = Intent(type=IntentType.ENUM, objective="Analyze JSON response body from GET /rest/admin/application-configuration",
+                   target_asset_id=asset_id)
+    state.record_intent(first, assets, status="done")
+    follow_up = Intent(type=IntentType.ENUM, objective="Analyze JSON response body from GET /metrics",
+                       target_asset_id=asset_id)
+    assert state.is_duplicate_intent(follow_up, assets) is False
+
+
+def test_same_endpoint_with_different_method_is_not_duplicate() -> None:
+    assets, asset_id, _ = _assets()
+    state = AlreadyExplored()
+    first = Intent(type=IntentType.ENUM, objective="GET /api JSON response analysis",
+                   target_asset_id=asset_id)
+    state.record_intent(first, assets, status="done")
+    follow_up = Intent(type=IntentType.ENUM, objective="OPTIONS /api JSON response analysis",
+                       target_asset_id=asset_id)
+    assert state.is_duplicate_intent(follow_up, assets) is False
+
+
+def test_same_endpoint_with_different_tool_is_not_duplicate() -> None:
+    assets, asset_id, _ = _assets()
+    state = AlreadyExplored()
+    first = Intent(type=IntentType.ENUM, objective="GET /api body check via extract_json_keys",
+                   target_asset_id=asset_id)
+    state.record_intent(first, assets, status="done")
+    follow_up = Intent(type=IntentType.ENUM, objective="GET /api body check via check_security_headers",
+                       target_asset_id=asset_id)
+    assert state.is_duplicate_intent(follow_up, assets) is False
+
+
+def test_status_codes_are_not_treated_as_ports() -> None:
+    assets, asset_id, _ = _assets()
+    state = AlreadyExplored()
+    intent = Intent(type=IntentType.ENUM, objective="Analyze HTTP 403 response body from /api",
+                    target_asset_id=asset_id)
+    assert state.fingerprint(intent, assets)[-1] is None
+    assert state.fingerprint(intent, assets)[-2] == "/api"
+
+
 def test_only_done_or_skipped_intents_count_for_similarity() -> None:
     assets, asset_id, _ = _assets()
     state = AlreadyExplored()
@@ -131,6 +184,41 @@ def test_all_vectors_exhausted_clean_finish() -> None:
         for _ in range(2):
             state.note_vector_skip(asset_id, vector)
     assert state.all_vectors_exhausted([asset_id]) is True
+
+
+def test_list_shaped_batch_probe_output_records_probed_endpoints() -> None:
+    assets, asset_id, storage = _assets()
+    state = AlreadyExplored()
+    intent = Intent(type=IntentType.ENUM, objective="Probe follow-up endpoints", target_asset_id=asset_id)
+    action = SimpleNamespace(
+        tools_used=["artex_sdk.batch_probe", "artex_sdk.build_url"],
+        stdout_truncated=json.dumps([
+            {"path": "/rest/admin/application-configuration",
+             "url": "http://api.example.test:3000/rest/admin/application-configuration",
+             "status": 200, "method": "GET"},
+            {"path": "/ftp", "url": "http://api.example.test:3000/ftp",
+             "status": 401, "method": "HEAD"},
+            {"path": "/dead", "url": "http://api.example.test:3000/dead",
+             "status": 404, "method": "GET"},
+        ]),
+    )
+    state.record_successful_action(action, intent, assets)
+    assert ("GET", "http://api.example.test:3000/rest/admin/application-configuration", 3000) in state.probed_endpoints
+    assert ("HEAD", "http://api.example.test:3000/ftp", 3000) in state.probed_endpoints
+    summary = state.compact_summary(asset_id, assets, storage)
+    assert summary["probed_paths"] == [
+        "http://api.example.test:3000/dead",
+        "http://api.example.test:3000/ftp",
+        "http://api.example.test:3000/rest/admin/application-configuration",
+    ]
+
+
+def test_summary_includes_relative_probed_paths() -> None:
+    assets, asset_id, storage = _assets()
+    state = AlreadyExplored()
+    state.probed_endpoints.add(("GET", "/metrics", None))
+    summary = state.compact_summary(asset_id, assets, storage)
+    assert summary["probed_paths"] == ["/metrics"]
 
 
 def test_compact_summary_shape() -> None:

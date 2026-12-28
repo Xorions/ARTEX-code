@@ -30,8 +30,20 @@ SIMILARITY_THRESHOLD = 0.75
 #: Consecutive duplicate-script skips per (target, vector) before exhaustion.
 EXHAUSTION_SKIP_LIMIT = 2
 
-_URL_RE = re.compile(r"https?://[^/\s]+(?::(\d+))?(/[^\s]*)?")
-_PORT_RE = re.compile(r"\b(\d{2,5})\b")
+_HTTP_URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
+_PATH_RE = re.compile(
+    r"(?<![\w.:/])/[A-Za-z0-9._~%!$&'()*+,;=:@-]+(?:/[A-Za-z0-9._~%!$&'()*+,;=:@-]*)*"
+    r"(?:\?[A-Za-z0-9._~%!$&'()*+,;=:@/?-]*)?"
+)
+_ROOT_RE = re.compile(r"(?<![\w.:/])/(?![\w/])")
+_HOST_PORT_RE = re.compile(r"\b(?:[A-Za-z0-9-]+\.)*[A-Za-z0-9-]+:(\d{2,5})(?=/|\b)")
+_PORT_HINT_RE = re.compile(r"\bport\s*(?:number\s*)?[:#]?\s*(\d{1,5})\b", re.IGNORECASE)
+_METHOD_RE = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE)\b")
+_TOOL_RE = re.compile(
+    r"\b(artex_sdk\.[a-z_]+|check_security_headers|extract_json_keys|status_code_summary|"
+    r"batch_probe|regex_match|build_url|fetch_headers|http_probe|http_request|dns_lookup|port_scan)\b",
+    re.IGNORECASE,
+)
 
 
 def _normalize_text(text: str) -> str:
@@ -44,20 +56,74 @@ def _similarity(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
-def _extract_path_port(objective: str) -> tuple[str | None, int | None]:
-    """Best-effort extraction of a path and port from a free-text objective."""
+def _normalize_endpoint_path(path: str) -> str:
+    """Normalize an endpoint path: collapse slashes, drop trailing slash, casefold."""
+    normalized = re.sub(r"/{2,}", "/", path.strip())
+    if not normalized.startswith("/"):
+        normalized = "/" + normalized
+    normalized = normalized.rstrip("/") or "/"
+    return normalized.casefold()
+
+
+def _valid_port(value: Any) -> int | None:
+    """Return a valid TCP port or None for non-port values such as status codes."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
+        return None
+    return value
+
+
+def _extract_endpoint_details(objective: str) -> tuple[str | None, str | None, str | None, int | None]:
+    """Extract (method, tool, path, port) hints from a free-text objective.
+
+    Only explicit URL paths, relative endpoint paths, explicit host/URL ports,
+    and ``port N`` hints are recognized. Bare integers such as HTTP status codes
+    (200/401/403/500) are never treated as ports.
+    """
+    text = objective or ""
     path: str | None = None
     port: int | None = None
-    match = _URL_RE.search(objective or "")
-    if match:
-        if match.group(1):
-            port = int(match.group(1))
-        path = match.group(2) or "/"
-    else:
-        port_match = _PORT_RE.search(objective or "")
-        if port_match:
-            port = int(port_match.group(1))
-    return path, port
+    working = text
+
+    url_match = _HTTP_URL_RE.search(text)
+    if url_match:
+        raw_url = url_match.group(0).rstrip(".,;:)")
+        working = text[:url_match.start()] + " " + text[url_match.end():]
+        try:
+            parsed = urlparse(raw_url)
+            port = _valid_port(parsed.port)
+            raw_path = parsed.path or "/"
+            if parsed.query:
+                raw_path = f"{raw_path}?{parsed.query}"
+            path = _normalize_endpoint_path(raw_path)
+        except ValueError:
+            path = None
+
+    if port is None:
+        host_port = _HOST_PORT_RE.search(working)
+        if host_port:
+            port = _valid_port(int(host_port.group(1)))
+            working = working[:host_port.start()] + " " + working[host_port.end():]
+
+    if port is None:
+        hint = _PORT_HINT_RE.search(working)
+        if hint:
+            port = _valid_port(int(hint.group(1)))
+
+    if path is None:
+        for candidate in _PATH_RE.finditer(working):
+            raw_path = candidate.group(0).rstrip(".,;:)")
+            if raw_path:
+                path = _normalize_endpoint_path(raw_path)
+                break
+        else:
+            if _ROOT_RE.search(working):
+                path = "/"
+
+    method_match = _METHOD_RE.search(text)
+    method = method_match.group(1) if method_match else None
+    tool_match = _TOOL_RE.search(text)
+    tool = tool_match.group(1).rsplit(".", 1)[-1].casefold() if tool_match else None
+    return method, tool, path, port
 
 
 def _url_port(url: str) -> int | None:
@@ -68,8 +134,8 @@ def _url_port(url: str) -> int | None:
         return None
 
 
-def _structured_output(output: Any) -> dict[str, Any] | None:
-    """Parse a sandbox stdout payload into a dict when possible."""
+def _structured_output(output: Any) -> dict[str, Any] | list[Any] | None:
+    """Parse a sandbox stdout payload into a dict or list when possible."""
     if not isinstance(output, str) or not output.strip():
         return None
     try:
@@ -81,7 +147,7 @@ def _structured_output(output: Any) -> dict[str, Any] | None:
             result = ast.literal_eval(output)
         except (SyntaxError, ValueError):
             return None
-    return result if isinstance(result, dict) else None
+    return result if isinstance(result, (dict, list)) else None
 
 
 class AlreadyExplored:
@@ -115,28 +181,46 @@ class AlreadyExplored:
         node = asset_graph.get_node(intent.target_asset_id) or {}
         return str(node.get("value", "")).lower().rstrip(".")
 
-    def fingerprint(self, intent: Intent, asset_graph: AssetGraph) -> tuple[str, str, str | None, int | None]:
-        """Return the normalized (target, action, path, port) fingerprint."""
+    def fingerprint(self, intent: Intent, asset_graph: AssetGraph) -> tuple[str, str, str | None, str | None, str | None, int | None]:
+        """Return the normalized (target, action, tool, method, path, port) fingerprint."""
         target = self._target_of(intent, asset_graph)
-        path, port = _extract_path_port(intent.objective)
-        return (target, intent.type.value, path, port)
+        method, tool, path, port = _extract_endpoint_details(intent.objective)
+        return (target, intent.type.value, tool, method, path, port)
+
+    @staticmethod
+    def _same_action_and_endpoint(
+        fingerprint: tuple[Any, ...], existing: tuple[Any, ...] | None,
+    ) -> bool:
+        """Return True when action, tool, method, path, and port all match."""
+        if not isinstance(existing, tuple) or len(existing) != len(fingerprint):
+            return False
+        return fingerprint[1:] == existing[1:]
 
     def is_duplicate_intent(self, intent: Intent, asset_graph: AssetGraph) -> bool:
         """Return True when the Intent duplicates already-explored work.
 
-        An Intent is dropped when, against a succeeded or skipped Intent:
-        * its normalized (target, action, path, port) fingerprint matches exactly, or
-        * its normalized objective is >= ``similarity_threshold`` similar for the
-          same target.
+        An Intent is only a duplicate when it targets the same asset and uses the
+        same action, tool, HTTP method, endpoint path, and port as a succeeded or
+        skipped Intent. Follow-up Intents on the same host but with a different
+        endpoint or method are never dropped.
+
+        For an Intent with an explicit endpoint fingerprint, an exact fingerprint
+        match is dropped immediately. For pathless Intents (or when checking
+        wording variants), the normalized objective must reach
+        ``similarity_threshold``.
         """
         fp = self.fingerprint(intent, asset_graph)
         normalized_objective = _normalize_text(intent.objective)
+        has_explicit_endpoint = any(value is not None for value in fp[2:])
         for entry in self.intent_history:
             if entry.get("status") not in {"done", "skipped"}:
                 continue
-            if entry.get("fingerprint") == fp:
+            existing = entry.get("fingerprint")
+            if has_explicit_endpoint and existing == fp:
                 return True
             if entry.get("target_asset_id") != intent.target_asset_id:
+                continue
+            if not self._same_action_and_endpoint(fp, existing):
                 continue
             if _similarity(normalized_objective, entry.get("normalized_objective", "")) >= self.similarity_threshold:
                 return True
@@ -178,14 +262,25 @@ class AlreadyExplored:
             capabilities[tool] = capabilities.get(tool, 0) + 1
 
         output = _structured_output(stdout)
-        if not output:
+        if output is None:
             return
 
-        status = output.get("status")
-        method = str(output.get("method", "GET")).upper()
+        def add_probed(item: dict[str, Any]) -> None:
+            item_status = item.get("status")
+            if isinstance(item_status, bool) or not isinstance(item_status, int) \
+                    or not 100 <= item_status <= 599:
+                return
+            item_method = str(item.get("method", "GET")).upper()
+            item_url = item.get("url")
+            item_path = item.get("path")
+            if isinstance(item_url, str) and item_url:
+                self.probed_endpoints.add((item_method, item_url, _url_port(item_url)))
+            elif isinstance(item_path, str) and item_path:
+                self.probed_endpoints.add((item_method, item_path, None))
 
         # port_scan output -> scanned_ports
-        if "recon.port_scan" in tools and isinstance(status, str) and status == "ok":
+        if isinstance(output, dict) and "recon.port_scan" in tools \
+                and isinstance(output.get("status"), str) and output.get("status") == "ok":
             scan_host = str(output.get("host", host or "")).lower().rstrip(".")
             for port_row in output.get("ports", []) or []:
                 if not isinstance(port_row, dict):
@@ -197,26 +292,22 @@ class AlreadyExplored:
                 if port_state == "open":
                     self.scanned_ports.add((scan_host, port))
 
-        # HTTP output -> probed_endpoints
+        # HTTP output -> probed_endpoints (dict results or list-shaped batch_probe output)
         http_tools = {"web.http_request", "web.http_probe", "web.fetch_headers"} & tools
         artex_http = {"artex_sdk.get", "artex_sdk.post", "artex_sdk.head", "artex_sdk.batch_probe"} & tools
         if http_tools or artex_http:
-            if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
-                url = output.get("url")
-                if isinstance(url, str):
-                    self.probed_endpoints.add((method, url, _url_port(url)))
-            # batch_probe returns a list; handled via stdout shape below
-            results = output.get("results")
-            if isinstance(results, list):
-                for item in results:
-                    if not isinstance(item, dict):
-                        continue
-                    item_status = item.get("status")
-                    item_method = str(item.get("method", "GET")).upper()
-                    item_url = item.get("url")
-                    if isinstance(item_status, int) and not isinstance(item_status, bool) \
-                            and 100 <= item_status <= 599 and isinstance(item_url, str):
-                        self.probed_endpoints.add((item_method, item_url, _url_port(item_url)))
+            if isinstance(output, dict):
+                add_probed(output)
+                for key in ("results", "probes", "endpoints"):
+                    nested = output.get(key)
+                    if isinstance(nested, list):
+                        for item in nested:
+                            if isinstance(item, dict):
+                                add_probed(item)
+            elif isinstance(output, list):
+                for item in output:
+                    if isinstance(item, dict):
+                        add_probed(item)
 
     # ------------------------------------------------------------------ #
     # Vector exhaustion
@@ -277,10 +368,11 @@ class AlreadyExplored:
         """Build a compact JSON summary replacing raw log dumps in Planner context."""
         node = asset_graph.get_node(target_asset_id) or {}
         target = str(node.get("value", ""))
-        open_ports = sorted({port for (h, port) in self.scanned_ports if h == target.lower().rstrip(".")})
+        host = target.lower().rstrip(".")
+        open_ports = sorted({port for (h, port) in self.scanned_ports if h == host})
         probed_paths = sorted({
             url_or_path for (method, url_or_path, port) in self.probed_endpoints
-            if url_or_path and target.lower().rstrip(".") in url_or_path.lower()
+            if url_or_path and (url_or_path.startswith("/") or host in url_or_path.lower())
         })
         findings = [{
             "finding_type": f.get("finding_type"),

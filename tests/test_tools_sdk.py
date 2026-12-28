@@ -84,6 +84,31 @@ def test_port_scan_rejects_invalid_inputs_before_subprocess(monkeypatch: pytest.
     assert not run.called
 
 
+def test_port_scan_defaults_to_common_web_ports_including_3000(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = Mock(return_value=SimpleNamespace(returncode=0, stdout=NMAP_XML, stderr=""))
+    monkeypatch.setattr("sandbox_env.tools_sdk.recon.subprocess.run", run)
+
+    port_scan("192.0.2.8")
+
+    command = run.call_args.args[0]
+    assert command[command.index("-p") + 1] == "80,443,3000,5000,8000,8080,8443"
+
+
+def test_port_scan_oversized_expression_error_guides_bounded_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = Mock()
+    monkeypatch.setattr("sandbox_env.tools_sdk.recon.subprocess.run", run)
+
+    with pytest.raises(ValueError, match="at most 1024 distinct ports per port_scan call") as excinfo:
+        port_scan("example.test", "1-5000")
+
+    message = str(excinfo.value)
+    assert "80,443,3000,5000,8000,8080,8443" in message
+    assert "Split larger ranges into separate calls" in message
+    assert not run.called
+
+
 def test_dns_lookup_deduplicates_addresses(monkeypatch: pytest.MonkeyPatch) -> None:
     records = [
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.5", 0)),
@@ -215,6 +240,71 @@ def test_artex_sdk_build_url_and_batch_probe_use_confirmed_active_base(
         "http://api.example.test:3000/", "http://api.example.test:3000/robots.txt"]
     assert artex_sdk.status_code_summary(results) == {
         "total": 2, "reachable": 2, "errors": 0, "by_status": {"200": 1, "404": 1}}
+
+
+def test_artex_sdk_build_url_and_batch_probe_use_known_open_ports(
+    monkeypatch: pytest.MonkeyPatch, http_scope: dict
+) -> None:
+    http_scope["targets"]["allowed"] = [{"type": "domain", "value": "api.example.test"}]
+    http_scope["known_open_ports"] = [22, 3000]
+    monkeypatch.setenv("ARTEX_SCOPE_SNAPSHOT", json.dumps(http_scope))
+    opener = SimpleNamespace(open=Mock(side_effect=[_response(200), _response(404)]))
+    monkeypatch.setattr("sandbox_env.tools_sdk.web.urllib.request.build_opener", Mock(return_value=opener))
+
+    assert artex_sdk.build_url("/rest/health") == "http://api.example.test:3000/rest/health"
+    results = artex_sdk.batch_probe(["/", "/rest/products/search"])
+
+    assert [result["status"] for result in results] == [200, 404]
+    assert [call.args[0].full_url for call in opener.open.call_args_list] == [
+        "http://api.example.test:3000/", "http://api.example.test:3000/rest/products/search"]
+    assert artex_sdk.status_code_summary(results) == {
+        "total": 2, "reachable": 2, "errors": 0, "by_status": {"200": 1, "404": 1}}
+
+
+def test_artex_sdk_build_url_prefers_confirmed_endpoint_then_https_443_then_default(
+    monkeypatch: pytest.MonkeyPatch, http_scope: dict
+) -> None:
+    http_scope["targets"]["allowed"] = [{"type": "domain", "value": "api.example.test"}]
+    http_scope["known_open_ports"] = [443]
+    monkeypatch.setenv("ARTEX_SCOPE_SNAPSHOT", json.dumps(http_scope))
+    assert artex_sdk.build_url("/health") == "https://api.example.test/health"
+
+    http_scope["known_http_endpoints"] = ["http://api.example.test:8080"]
+    monkeypatch.setenv("ARTEX_SCOPE_SNAPSHOT", json.dumps(http_scope))
+    assert artex_sdk.build_url("/health") == "http://api.example.test:8080/health"
+
+    del http_scope["known_http_endpoints"]
+    del http_scope["known_open_ports"]
+    monkeypatch.setenv("ARTEX_SCOPE_SNAPSHOT", json.dumps(http_scope))
+    assert artex_sdk.build_url("/health") == "http://api.example.test/health"
+
+
+def test_artex_sdk_batch_probe_and_summary_report_failed_urls_and_errors(
+    monkeypatch: pytest.MonkeyPatch, http_scope: dict
+) -> None:
+    http_scope["targets"]["allowed"] = [{"type": "domain", "value": "juice-shop"}]
+    http_scope["known_open_ports"] = [3000]
+    monkeypatch.setenv("ARTEX_SCOPE_SNAPSHOT", json.dumps(http_scope))
+    opener = SimpleNamespace(open=Mock(side_effect=[
+        URLError("connection refused"), TimeoutError("timed out")]))
+    monkeypatch.setattr("sandbox_env.tools_sdk.web.urllib.request.build_opener", Mock(return_value=opener))
+
+    results = artex_sdk.batch_probe(["/", "/rest/health"])
+
+    assert [result["url"] for result in results] == [
+        "http://juice-shop:3000/", "http://juice-shop:3000/rest/health"]
+    assert [result["status"] for result in results] == [None, None]
+    assert results[0]["error"].startswith("URLError:")
+    assert results[1]["error"].startswith("TimeoutError:")
+    assert artex_sdk.status_code_summary(results) == {
+        "total": 2, "reachable": 0, "errors": 2, "by_status": {},
+        "failures": [
+            {"method": "GET", "path": "/", "url": "http://juice-shop:3000/",
+             "error": results[0]["error"]},
+            {"method": "GET", "path": "/rest/health", "url": "http://juice-shop:3000/rest/health",
+             "error": results[1]["error"]},
+        ],
+    }
 
 
 def test_artex_sdk_http_wrappers_and_parsers(monkeypatch: pytest.MonkeyPatch, http_scope: dict) -> None:

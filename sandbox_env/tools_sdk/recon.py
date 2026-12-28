@@ -7,20 +7,27 @@ from typing import Any
 
 from .utils import normalize_hostname, parse_ports
 
+_DEFAULT_WEB_PORTS = "80,443,3000,5000,8000,8080,8443"
+_MAX_SCAN_PORTS = 1024
 
-def port_scan(host: str, ports: str = "1-1024", timeout_seconds: int = 30) -> dict[str, Any]:
+
+def port_scan(host: str, ports: str = _DEFAULT_WEB_PORTS, timeout_seconds: int = 30) -> dict[str, Any]:
     """Run a bounded Nmap TCP connect scan and return parsed structured results.
 
     Uses Nmap ``-sT`` (a normal TCP connect scan), disables DNS resolution and
     host discovery, and does not run NSE scripts or exploit checks. Call only
     after confirming the host is in the active engagement scope. At most 1,024
-    distinct ports may be requested in one call.
+    distinct ports may be requested in one call; split larger ranges into
+    separate calls across multiple Intents so every call stays at or below the
+    limit.
 
     Args:
         host: One DNS name or IP address. URL syntax, wildcard and whitespace
             are rejected; CIDR ranges are not accepted.
         ports: Comma-separated TCP ports/ranges, e.g. ``"22,80,443,8000-8002"``.
-            Defaults to ``"1-1024"``.
+            Defaults to common web/lab ports
+            ``"80,443,3000,5000,8000,8080,8443"`` so non-default HTTP ports
+            such as 3000 are included during initial recon.
         timeout_seconds: Nmap host timeout from 1 through 120 seconds.
 
     Returns:
@@ -43,7 +50,16 @@ def port_scan(host: str, ports: str = "1-1024", timeout_seconds: int = 30) -> di
         ``result = port_scan("192.0.2.10", ports="22,80,443")``
     """
     normalized_host = normalize_hostname(host)
-    parsed_ports = parse_ports(ports, max_ports=1024)
+    try:
+        parsed_ports = parse_ports(ports, max_ports=_MAX_SCAN_PORTS)
+    except ValueError as exc:
+        if "exceeds max_ports" in str(exc):
+            raise ValueError(
+                f"{exc}; scan at most {_MAX_SCAN_PORTS} distinct ports per port_scan call. "
+                "Split larger ranges into separate calls and include common web ports "
+                f"{_DEFAULT_WEB_PORTS}"
+            ) from exc
+        raise
     if not 1 <= timeout_seconds <= 120:
         raise ValueError("timeout_seconds must be between 1 and 120")
     port_expression = ",".join(str(port) for port in parsed_ports)

@@ -150,6 +150,50 @@ def extract_confirmed_http_endpoints(context: str, *, maximum: int = 8) -> list[
     return endpoints
 
 
+def extract_known_open_ports(context: str, *, host: str | None = None,
+                             maximum: int = 12) -> list[int]:
+    """Extract bounded open TCP ports from the generated known-surface section.
+
+    Args:
+        context: Output from ``build_known_surface_context``.
+        host: Optional hostname/IP to restrict extraction to one host section.
+            When omitted, open TCP ports from all listed hosts are merged.
+        maximum: Maximum number of ports to return.
+
+    Returns:
+        Valid deduplicated open TCP ports in stable discovery order.
+
+    Example:
+        ``extract_known_open_ports(context, host="juice-shop")`` returns
+        ``[3000]`` when that port was confirmed open by ``recon.port_scan``.
+    """
+    if maximum < 1:
+        raise ValueError("maximum must be positive")
+    wanted = host.strip().rstrip(".").casefold() if isinstance(host, str) and host.strip() else None
+    ports: list[int] = []
+    current_host: str | None = None
+    for line in (context or "").splitlines():
+        if line.startswith("- "):
+            current_host = line[2:].split(";", 1)[0].strip().rstrip(".").casefold()
+            continue
+        match = re.match(r"^\s+TCP open:\s*(.+)$", line)
+        if not match:
+            continue
+        if wanted is not None and current_host != wanted:
+            continue
+        for item in match.group(1).split(","):
+            port_match = re.match(r"\s*(\d{1,5})/([A-Za-z0-9_-]+)", item)
+            if not port_match or port_match.group(2).casefold() != "tcp":
+                continue
+            port = int(port_match.group(1))
+            if not 1 <= port <= 65535 or port in ports:
+                continue
+            ports.append(port)
+            if len(ports) >= maximum:
+                return ports
+    return ports
+
+
 def _structured_output(output: Any) -> dict[str, Any] | None:
     if not isinstance(output, str) or not output.strip():
         return None
