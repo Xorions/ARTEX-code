@@ -60,14 +60,30 @@ uv run python -m src.main --gui
 
 The dashboard binds to `127.0.0.1:8000` by default. Override the bind address with `--host` and `--port` when needed. The GUI exposes scope controls and report/memory data, so bind it only on a trusted interface.
 
+The **LLM Settings** tab edits Planner/Worker providers (`openrouter`, `openai`,
+`anthropic`, `google_genai`, or `ollama`), base URLs, model names, API keys,
+`PLANNER_MAX_TOKENS`, and `PLANNER_TIMEOUT_SECONDS`. Keys are masked when read
+back and written only to the local `.env`; leaving a key blank keeps the saved
+value. Each card includes **Test Connection**, which sends a short `Reply with
+OK` prompt with a strict timeout and reports latency, response preview, usage,
+or a clear authentication/timeout/connection/model error.
+
 ### Hybrid Multi-Agent LLM configuration
 
-Planner and Worker can each use a different provider, model, OpenAI-compatible
-base URL, and API key. Any unset `PLANNER_*` or `WORKER_*` variable falls back
-to the global `LLM_PROVIDER`, `LLM_MODEL`, `OPENAI_BASE_URL`, and provider API
-key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GOOGLE_API_KEY`). Keep
-credentials in `.env`; `.env` is git-ignored and `.env.example` contains only
-placeholders.
+Planner and Worker can each use a different provider, model, base URL, and API
+key. Any unset `PLANNER_*` or `WORKER_*` variable falls back to the global
+`LLM_PROVIDER`, `LLM_MODEL`, `OPENAI_BASE_URL`, and provider API key
+(`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, or
+`OPENROUTER_API_KEY`). Keep credentials in `.env`; `.env` is git-ignored and
+`.env.example` contains only placeholders.
+
+Supported provider names:
+
+- `openrouter`: OpenAI-compatible client, default base URL `https://openrouter.ai/api/v1`.
+- `openai`: OpenAI client, using `OPENAI_BASE_URL` when configured.
+- `anthropic`: native Anthropic client; `PLANNER_BASE_URL`/`WORKER_BASE_URL` override the endpoint.
+- `google_genai`: native Google Generative AI client; base URL overrides the API endpoint.
+- `ollama`: OpenAI-compatible client, default base URL `http://localhost:11434/v1`; no real API key is required.
 
 Example: Planner uses an external OpenAI-compatible endpoint (for example
 Gemini's OpenAI compatibility endpoint or OpenAI), while Worker stays on local
@@ -95,10 +111,12 @@ WORKER_BASE_URL=http://localhost:11434/v1
 WORKER_API_KEY=<ollama-placeholder>
 ```
 
-For local Ollama, any non-empty placeholder API key (such as `ollama`) is
-accepted. For a native Gemini or Anthropic setup, set `PLANNER_PROVIDER` to
-`google_genai` or `anthropic` and use `GOOGLE_API_KEY`/`ANTHROPIC_API_KEY` or
-the role-specific `PLANNER_API_KEY`/`WORKER_API_KEY` override.
+For local Ollama, set the role provider to `ollama` (or keep the
+OpenAI-compatible example with a `/v1` base URL); any non-empty placeholder API
+key (such as `ollama`) is accepted. For a native Gemini or Anthropic setup, set
+`PLANNER_PROVIDER` to `google_genai` or `anthropic` and use
+`GOOGLE_API_KEY`/`ANTHROPIC_API_KEY` or the role-specific
+`PLANNER_API_KEY`/`WORKER_API_KEY` override.
 
 Planner LLM calls are bounded by `PLANNER_MAX_TOKENS` (default `4096`) and
 `PLANNER_TIMEOUT_SECONDS` (default `120`). Both the provider request and the

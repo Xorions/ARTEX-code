@@ -202,11 +202,92 @@ def test_worker_model_does_not_receive_planner_limits(monkeypatch: pytest.Monkey
     assert observed == {"model": "worker-model", "api_key": "test-key", "temperature": 0}
 
 
+def test_openrouter_and_ollama_use_openai_compatible_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    observed: list[dict[str, Any]] = []
+
+    def chat_openai(**kwargs):
+        observed.append(kwargs)
+        return "model"
+
+    monkeypatch.setitem(sys.modules, "langchain_openai", SimpleNamespace(ChatOpenAI=chat_openai))
+    settings = Settings.from_env(env_file=None, environ={
+        "PLANNER_PROVIDER": "openrouter", "PLANNER_MODEL": "openai/gpt-4o-mini",
+        "OPENROUTER_API_KEY": "openrouter-key",
+        "PLANNER_MAX_TOKENS": "1024", "PLANNER_TIMEOUT_SECONDS": "30",
+        "WORKER_PROVIDER": "ollama", "WORKER_MODEL": "qwen2.5-coder:7b",
+    })
+    assert settings.model_config("planner") == (
+        "openrouter", "openai/gpt-4o-mini", "openrouter-key")
+    assert settings.model_config("worker") == (
+        "ollama", "qwen2.5-coder:7b", "ollama")
+    assert create_chat_model(settings, "planner") == "model"
+    assert create_chat_model(settings, "worker") == "model"
+    assert observed == [
+        {"model": "openai/gpt-4o-mini", "api_key": "openrouter-key", "temperature": 0,
+         "max_tokens": 1024, "timeout": 30, "base_url": "https://openrouter.ai/api/v1"},
+        {"model": "qwen2.5-coder:7b", "api_key": "ollama", "temperature": 0,
+         "base_url": "http://localhost:11434/v1"},
+    ]
+
+    custom_observed: list[dict[str, Any]] = []
+    monkeypatch.setitem(sys.modules, "langchain_openai",
+                        SimpleNamespace(ChatOpenAI=lambda **kwargs: custom_observed.append(kwargs) or "model"))
+    custom = Settings.from_env(env_file=None, environ={
+        "PLANNER_PROVIDER": "openrouter", "PLANNER_MODEL": "openai/gpt-4o-mini",
+        "PLANNER_API_KEY": "role-key", "PLANNER_BASE_URL": "https://proxy.example.test/v1",
+        "WORKER_PROVIDER": "ollama", "WORKER_MODEL": "qwen2.5-coder:7b",
+        "WORKER_API_KEY": "ollama-role-key", "WORKER_BASE_URL": "http://ollama.example.test:11434/v1",
+    })
+    create_chat_model(custom, "planner")
+    create_chat_model(custom, "worker")
+    assert custom_observed[0]["base_url"] == "https://proxy.example.test/v1"
+    assert custom_observed[0]["api_key"] == "role-key"
+    assert custom_observed[1]["base_url"] == "http://ollama.example.test:11434/v1"
+    assert custom_observed[1]["api_key"] == "ollama-role-key"
+
+
+def test_native_provider_base_urls_are_forwarded(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    observed: dict[str, dict[str, Any]] = {}
+
+    def chat_anthropic(**kwargs):
+        observed["anthropic"] = kwargs
+        return "anthropic-model"
+
+    def chat_google(**kwargs):
+        observed["google"] = kwargs
+        return "google-model"
+
+    monkeypatch.setitem(sys.modules, "langchain_anthropic", SimpleNamespace(ChatAnthropic=chat_anthropic))
+    monkeypatch.setitem(sys.modules, "langchain_google_genai",
+                        SimpleNamespace(ChatGoogleGenerativeAI=chat_google))
+    anthropic_settings = Settings.from_env(env_file=None, environ={
+        "PLANNER_PROVIDER": "anthropic", "PLANNER_MODEL": "claude-test",
+        "PLANNER_API_KEY": "anthropic-key", "PLANNER_BASE_URL": "https://anthropic.example.test",
+    })
+    google_settings = Settings.from_env(env_file=None, environ={
+        "WORKER_PROVIDER": "google_genai", "WORKER_MODEL": "gemini-test",
+        "WORKER_API_KEY": "google-key", "WORKER_BASE_URL": "https://google.example.test/",
+    })
+    assert create_chat_model(anthropic_settings, "planner") == "anthropic-model"
+    assert create_chat_model(google_settings, "worker") == "google-model"
+    assert observed["anthropic"]["base_url"] == "https://anthropic.example.test"
+    assert observed["google"]["client_options"] == {"api_endpoint": "google.example.test"}
+
+
 def test_env_example_documents_hybrid_role_overrides() -> None:
     content = (Path(__file__).resolve().parents[1] / ".env.example").read_text(encoding="utf-8")
     for name in ("LLM_MODEL", "PLANNER_BASE_URL", "PLANNER_API_KEY",
                  "PLANNER_MAX_TOKENS", "PLANNER_TIMEOUT_SECONDS",
-                 "WORKER_BASE_URL", "WORKER_API_KEY", "WORKER_MODEL"):
+                 "WORKER_BASE_URL", "WORKER_API_KEY", "WORKER_MODEL",
+                 "OPENROUTER_API_KEY"):
         assert name in content
 
 

@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 import yaml
+from dotenv import dotenv_values
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -56,6 +57,54 @@ def _project(root: Path, scope: dict[str, Any] | None = None) -> tuple[Path, Set
     return scope_path, settings
 
 
+class LLMStatusError(RuntimeError):
+    """Fake provider exception carrying an HTTP status code."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class RecordingModel:
+    """Fake chat model that records prompts, usage, and optionally fails."""
+
+    def __init__(self, *, response: Any = None, error: BaseException | None = None,
+                 delay: float = 0.0) -> None:
+        self.response = response
+        self.error = error
+        self.delay = delay
+        self.prompts: list[str] = []
+
+    def invoke(self, prompt: str) -> Any:
+        self.prompts.append(prompt)
+        if self.delay:
+            time.sleep(self.delay)
+        if self.error is not None:
+            raise self.error
+        return self.response
+
+
+def _llm_payload(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "planner": {
+            "provider": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "model": "gpt-test",
+            "api_key": "",
+        },
+        "worker": {
+            "provider": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "model": "gpt-test",
+            "api_key": "",
+        },
+        "planner_max_tokens": 4096,
+        "planner_timeout_seconds": 120,
+    }
+    payload.update(overrides)
+    return payload
+
+
 def test_status_reports_validated_scope_profile_targets_and_docker(tmp_path: Path) -> None:
     _, settings = _project(tmp_path)
     app = create_app(settings, tmp_path, docker_probe=lambda: {"available": True, "version": "test", "error": None})
@@ -84,10 +133,13 @@ def test_dashboard_serves_single_page_and_project_logo(tmp_path: Path) -> None:
         script = client.get("/static/app.js")
     assert page.status_code == 200 and "Assets &amp; Findings" in page.text
     assert "Run control" in page.text and "Live Execution Feed" in page.text
+    assert "LLM Settings" in page.text and "Planner LLM" in page.text and "Worker LLM" in page.text
+    assert 'id="llm-planner-api-key"' in page.text and 'id="llm-worker-test"' in page.text
     assert logo.status_code == 200 and logo.headers["content-type"] == "image/jpeg"
     assert mounted_logo.status_code == 200
     assert script.status_code == 200
     assert "brand-fallback" in page.text
+    assert "providerPresets" in script.text and "/api/llm/test" in script.text
 
 
 def test_status_still_reports_docker_when_scope_is_missing(tmp_path: Path) -> None:
@@ -416,4 +468,337 @@ def test_planner_receives_objective_as_context_with_authoritative_scope(tmp_path
     assert '"initial_objective": "Review headers"' in prompts[0]
     assert '"requested_url": "http://api.example.test:3000/rest"' in prompts[0]
     assert '"denied"' in prompts[0] and "cannot override scope" in prompts[0]
+
+
+def test_llm_config_get_masks_keys_and_reports_active_settings(tmp_path: Path) -> None:
+    _project(tmp_path)
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "PLANNER_PROVIDER=openrouter\n"
+        "PLANNER_BASE_URL=https://openrouter.ai/api/v1\n"
+        "PLANNER_MODEL=openai/gpt-4o-mini\n"
+        "PLANNER_API_KEY=sk-or-secret-1234\n"
+        "WORKER_PROVIDER=ollama\n"
+        "WORKER_MODEL=qwen2.5-coder:7b\n"
+        "WORKER_BASE_URL=http://localhost:11434/v1\n"
+        "PLANNER_MAX_TOKENS=8192\n"
+        "PLANNER_TIMEOUT_SECONDS=45\n",
+        encoding="utf-8",
+    )
+    settings = Settings.from_env(env_path, environ={})
+
+    with TestClient(create_app(settings, tmp_path)) as client:
+        response = client.get("/api/llm/config")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["planner"]["provider"] == "openrouter"
+    assert payload["planner"]["base_url"] == "https://openrouter.ai/api/v1"
+    assert payload["planner"]["model"] == "openai/gpt-4o-mini"
+    assert payload["planner"]["api_key"] == "********1234"
+    assert payload["planner"]["api_key_configured"] is True
+    assert payload["worker"]["provider"] == "ollama"
+    assert payload["worker"]["base_url"] == "http://localhost:11434/v1"
+    assert payload["worker"]["api_key"] is None
+    assert payload["worker"]["api_key_configured"] is False
+    assert payload["planner_max_tokens"] == 8192
+    assert payload["planner_timeout_seconds"] == 45
+    assert "sk-or-secret-1234" not in response.text
+
+
+def test_llm_config_post_updates_env_and_preserves_comments_and_existing_keys(tmp_path: Path) -> None:
+    _project(tmp_path)
+    env_path = tmp_path / ".env"
+    original = (
+        "# Keep this comment\n"
+        "CUSTOM_FLAG=keep-me\n"
+        "PLANNER_PROVIDER=openai\n"
+        "PLANNER_MODEL=old-planner\n"
+        "PLANNER_API_KEY=old-planner-key-1111\n"
+        "WORKER_PROVIDER=openai\n"
+        "WORKER_MODEL=old-worker\n"
+        "WORKER_API_KEY=old-worker-key-2222\n"
+        "# trailing comment\n"
+    )
+    env_path.write_text(original, encoding="utf-8")
+    settings = Settings.from_env(env_path, environ={})
+    payload = _llm_payload(
+        planner={"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1",
+                 "model": "openai/gpt-4o-mini", "api_key": ""},
+        worker={"provider": "anthropic", "base_url": "https://api.anthropic.com",
+                "model": "claude-test", "api_key": "********2222"},
+        planner_max_tokens=2048,
+        planner_timeout_seconds=30,
+    )
+
+    with TestClient(create_app(settings, tmp_path)) as client:
+        saved = client.post("/api/llm/config", json=payload)
+        current = client.get("/api/llm/config")
+        status = client.get("/api/status")
+
+    assert saved.status_code == 200
+    assert saved.json()["saved"] is True
+    assert saved.json()["planner"]["api_key"] == "********1111"
+    assert saved.json()["worker"]["api_key"] == "********2222"
+    assert "old-planner-key-1111" not in saved.text and "old-worker-key-2222" not in saved.text
+    assert saved.json()["planner_max_tokens"] == 2048
+    assert saved.json()["planner_timeout_seconds"] == 30
+    assert current.json()["planner"]["provider"] == "openrouter"
+    assert current.json()["worker"]["model"] == "claude-test"
+    assert status.json()["models"]["planner_provider"] == "openrouter"
+    assert status.json()["models"]["worker_provider"] == "anthropic"
+
+    text = env_path.read_text(encoding="utf-8")
+    assert text.startswith("# Keep this comment\nCUSTOM_FLAG=keep-me\n")
+    assert "# trailing comment\n" in text
+    assert "PLANNER_API_KEY=old-planner-key-1111" in text
+    assert "WORKER_API_KEY=old-worker-key-2222" in text
+    values = dotenv_values(env_path)
+    assert values["CUSTOM_FLAG"] == "keep-me"
+    assert values["PLANNER_PROVIDER"] == "openrouter"
+    assert values["PLANNER_BASE_URL"] == "https://openrouter.ai/api/v1"
+    assert values["PLANNER_MODEL"] == "openai/gpt-4o-mini"
+    assert values["PLANNER_API_KEY"] == "old-planner-key-1111"
+    assert values["WORKER_PROVIDER"] == "anthropic"
+    assert values["WORKER_BASE_URL"] == "https://api.anthropic.com"
+    assert values["WORKER_MODEL"] == "claude-test"
+    assert values["WORKER_API_KEY"] == "old-worker-key-2222"
+    assert values["PLANNER_MAX_TOKENS"] == "2048"
+    assert values["PLANNER_TIMEOUT_SECONDS"] == "30"
+
+    updated_payload = _llm_payload(
+        planner={"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1",
+                 "model": "openai/gpt-4o-mini", "api_key": "sk-or-new-secret-9999"},
+        worker={"provider": "anthropic", "base_url": "https://api.anthropic.com",
+                "model": "claude-test", "api_key": ""},
+        planner_max_tokens=1024,
+        planner_timeout_seconds=15,
+    )
+    with TestClient(create_app(settings, tmp_path)) as client:
+        second = client.post("/api/llm/config", json=updated_payload)
+        after = client.get("/api/llm/config")
+    assert second.status_code == 200
+    assert second.json()["planner"]["api_key"] == "********9999"
+    assert second.json()["worker"]["api_key"] == "********2222"
+    assert "sk-or-new-secret-9999" not in after.text
+    values = dotenv_values(env_path)
+    assert values["PLANNER_API_KEY"] == "sk-or-new-secret-9999"
+    assert values["WORKER_API_KEY"] == "old-worker-key-2222"
+
+
+def test_llm_config_post_creates_env_file_when_missing(tmp_path: Path) -> None:
+    _, settings = _project(tmp_path)
+    env_path = tmp_path / ".env"
+    assert not env_path.exists()
+    payload = _llm_payload(
+        planner={"provider": "openai", "base_url": "", "model": "gpt-test",
+                 "api_key": "sk-created-key-7777"},
+        worker={"provider": "ollama", "base_url": "http://localhost:11434/v1",
+                "model": "qwen2.5-coder:7b", "api_key": ""},
+    )
+    with TestClient(create_app(settings, tmp_path)) as client:
+        response = client.post("/api/llm/config", json=payload)
+    assert response.status_code == 200
+    values = dotenv_values(env_path)
+    assert values["PLANNER_PROVIDER"] == "openai"
+    assert values["PLANNER_API_KEY"] == "sk-created-key-7777"
+    assert values["WORKER_PROVIDER"] == "ollama"
+    assert values["WORKER_BASE_URL"] == "http://localhost:11434/v1"
+    assert "WORKER_API_KEY" not in values
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("planner_max_tokens", 255),
+    ("planner_max_tokens", 32769),
+    ("planner_timeout_seconds", 4),
+    ("planner_timeout_seconds", 3601),
+])
+def test_llm_config_post_rejects_out_of_bounds_planner_limits(
+    tmp_path: Path, field: str, value: int
+) -> None:
+    _project(tmp_path)
+    env_path = tmp_path / ".env"
+    original = "# untouched\nPLANNER_PROVIDER=openai\nOPENAI_API_KEY=orig-key\n"
+    env_path.write_text(original, encoding="utf-8")
+    settings = Settings.from_env(env_path, environ={})
+    payload = _llm_payload()
+    payload[field] = value
+
+    with TestClient(create_app(settings, tmp_path)) as client:
+        response = client.post("/api/llm/config", json=payload)
+        current = client.get("/api/llm/config")
+
+    assert response.status_code == 422
+    assert env_path.read_text(encoding="utf-8") == original
+    assert current.json()["planner_max_tokens"] == 4096
+    assert current.json()["planner_timeout_seconds"] == 120
+
+
+def test_llm_config_post_rejects_invalid_provider_and_base_url(tmp_path: Path) -> None:
+    _, settings = _project(tmp_path)
+    payload = _llm_payload()
+    payload["planner"]["provider"] = "unknown_provider"
+    with TestClient(create_app(settings, tmp_path)) as client:
+        bad_provider = client.post("/api/llm/config", json=payload)
+    assert bad_provider.status_code == 422
+
+    payload = _llm_payload()
+    payload["worker"]["base_url"] = "ftp://invalid.example.test"
+    with TestClient(create_app(settings, tmp_path)) as client:
+        bad_url = client.post("/api/llm/config", json=payload)
+    assert bad_url.status_code == 422
+    assert not (tmp_path / ".env").exists()
+
+
+def test_llm_test_endpoint_uses_form_config_and_falls_back_to_saved_key(tmp_path: Path) -> None:
+    _project(tmp_path)
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "PLANNER_PROVIDER=openrouter\n"
+        "PLANNER_MODEL=saved-planner-model\n"
+        "PLANNER_API_KEY=saved-planner-key-1234\n"
+        "WORKER_PROVIDER=ollama\n"
+        "WORKER_MODEL=qwen2.5-coder:7b\n",
+        encoding="utf-8",
+    )
+    settings = Settings.from_env(env_path, environ={})
+    captured: dict[str, Any] = {}
+    model = RecordingModel(response=SimpleNamespace(
+        content="OK", usage_metadata={"input_tokens": 7, "output_tokens": 2}))
+
+    def factory(factory_settings: Settings, role: str) -> RecordingModel:
+        captured["settings"] = factory_settings
+        captured["role"] = role
+        return model
+
+    base_request = {
+        "role": "planner",
+        "provider": "openrouter",
+        "base_url": "https://proxy.example.test/v1",
+        "model": "openai/gpt-4o-mini",
+        "api_key": "",
+    }
+    with TestClient(create_app(settings, tmp_path, llm_factory=factory)) as client:
+        fallback_blank = client.post("/api/llm/test", json=base_request)
+        assert captured["role"] == "planner"
+        assert captured["settings"].planner_provider == "openrouter"
+        assert captured["settings"].planner_model == "openai/gpt-4o-mini"
+        assert captured["settings"].planner_base_url == "https://proxy.example.test/v1"
+        assert captured["settings"].planner_api_key == "saved-planner-key-1234"
+        assert model.prompts == ["Reply with OK"]
+
+        fallback_masked = client.post("/api/llm/test", json={**base_request, "api_key": "********1234"})
+        assert captured["settings"].planner_api_key == "saved-planner-key-1234"
+
+        new_key = client.post("/api/llm/test", json={**base_request, "api_key": "fresh-key-5678"})
+        assert captured["settings"].planner_api_key == "fresh-key-5678"
+
+        worker = client.post("/api/llm/test", json={
+            "role": "worker", "provider": "ollama", "base_url": "",
+            "model": "qwen2.5-coder:7b", "api_key": "",
+        })
+
+    for response in (fallback_blank, fallback_masked, new_key, worker):
+        assert response.status_code == 200
+        body = response.json()
+        assert body["ok"] is True
+        assert body["error"] is None
+        assert body["response_preview"] == "OK"
+        assert body["usage"] == {"input_tokens": 7, "output_tokens": 2, "total_tokens": 9}
+        assert isinstance(body["latency_ms"], int) and body["latency_ms"] >= 0
+    assert fallback_blank.json()["provider"] == "openrouter"
+    assert fallback_blank.json()["model"] == "openai/gpt-4o-mini"
+    assert worker.json()["role"] == "worker"
+    assert worker.json()["provider"] == "ollama"
+    assert captured["role"] == "worker"
+    assert captured["settings"].worker_base_url is None
+    assert captured["settings"].worker_api_key == "ollama"
+
+
+def test_llm_test_falls_back_to_key_saved_in_dotenv_file(tmp_path: Path) -> None:
+    _, base_settings = _project(tmp_path)
+    settings = replace(base_settings, openai_api_key=None)
+    (tmp_path / ".env").write_text(
+        "PLANNER_PROVIDER=openai\nPLANNER_API_KEY=dotenv-planner-key-4321\n",
+        encoding="utf-8",
+    )
+    captured: dict[str, Any] = {}
+
+    def factory(factory_settings: Settings, role: str) -> RecordingModel:
+        captured["settings"] = factory_settings
+        captured["role"] = role
+        return RecordingModel(response=SimpleNamespace(content="OK"))
+
+    app = create_app(settings, tmp_path, llm_factory=factory)
+    with TestClient(app) as client:
+        response = client.post("/api/llm/test", json={
+            "role": "planner", "provider": "openai", "base_url": "",
+            "model": "gpt-test", "api_key": "",
+        })
+    assert response.status_code == 200 and response.json()["ok"] is True
+    assert captured["settings"].planner_api_key == "dotenv-planner-key-4321"
+
+
+def test_llm_test_endpoint_requires_key_for_non_ollama_providers(tmp_path: Path) -> None:
+    settings = Settings(worker_provider="anthropic", worker_model="claude-test",
+                        planner_provider="openai", planner_model="gpt-test")
+    app = create_app(settings, tmp_path, llm_factory=pytest.fail)
+    with TestClient(app) as client:
+        response = client.post("/api/llm/test", json={
+            "role": "worker", "provider": "anthropic", "base_url": "",
+            "model": "claude-test", "api_key": "",
+        })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is False
+    assert "API key" in body["error"]
+    assert body["latency_ms"] == 0
+
+
+@pytest.mark.parametrize(("provider", "error", "expected"), [
+    ("openai", LLMStatusError("Error code: 401 - Incorrect API key provided", 401),
+     "Authentication failed"),
+    ("openrouter", LLMStatusError("Error code: 404 - The model does not exist", 404),
+     "was not found"),
+    ("ollama", ConnectionError("Connection refused"), "Ollama"),
+])
+def test_llm_test_endpoint_returns_clear_errors_without_crashing(
+    tmp_path: Path, provider: str, error: BaseException, expected: str
+) -> None:
+    _, settings = _project(tmp_path)
+    model = RecordingModel(error=error)
+    app = create_app(settings, tmp_path, llm_factory=lambda _settings, _role: model)
+    with TestClient(app) as client:
+        response = client.post("/api/llm/test", json={
+            "role": "worker", "provider": provider,
+            "base_url": "http://localhost:11434/v1" if provider == "ollama" else "",
+            "model": "missing-model", "api_key": "test-key",
+        })
+        alive = client.get("/api/status")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is False
+    assert body["error"] and expected.lower() in body["error"].lower()
+    assert body["response_preview"] == "" and body["usage"] is None
+    assert body["role"] == "worker" and body["provider"] == provider
+    assert isinstance(body["latency_ms"], int) and body["latency_ms"] >= 0
+    assert alive.status_code == 200
+
+
+def test_llm_test_endpoint_enforces_strict_timeout(tmp_path: Path) -> None:
+    _, settings = _project(tmp_path)
+    slow_model = RecordingModel(response=SimpleNamespace(content="too late"), delay=0.6)
+    app = create_app(settings, tmp_path, llm_factory=lambda _settings, _role: slow_model)
+    started = time.perf_counter()
+    with TestClient(app) as client:
+        response = client.post("/api/llm/test", json={
+            "role": "worker", "provider": "openai", "base_url": "",
+            "model": "slow-model", "api_key": "test-key", "timeout_seconds": 0.05,
+        })
+    elapsed = time.perf_counter() - started
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is False
+    assert "timed out" in body["error"].lower()
+    assert elapsed < 0.5
 

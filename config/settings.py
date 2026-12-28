@@ -12,6 +12,17 @@ class SettingsError(ValueError):
     """Raised when an environment setting is missing or outside safe bounds."""
 
 
+PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
+    "openrouter": "https://openrouter.ai/api/v1",
+    "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com",
+    "google_genai": "https://generativelanguage.googleapis.com",
+    "ollama": "http://localhost:11434/v1",
+}
+SUPPORTED_PROVIDERS = tuple(PROVIDER_DEFAULT_BASE_URLS)
+OPENAI_COMPATIBLE_PROVIDERS = frozenset({"openai", "openrouter", "ollama"})
+
+
 @dataclass(frozen=True)
 class Settings:
     """Global model, retry, sandbox, output, and persistence configuration."""
@@ -19,6 +30,7 @@ class Settings:
     openai_api_key: str | None = field(default=None, repr=False)
     anthropic_api_key: str | None = field(default=None, repr=False)
     google_api_key: str | None = field(default=None, repr=False)
+    openrouter_api_key: str | None = field(default=None, repr=False)
     planner_provider: str | None = None
     worker_provider: str | None = None
     planner_model: str | None = None
@@ -80,7 +92,7 @@ class Settings:
         provider = (value("LLM_PROVIDER") or "openai").lower()
         planner_provider = (value("PLANNER_PROVIDER") or provider).lower()
         worker_provider = (value("WORKER_PROVIDER") or provider).lower()
-        supported = {"openai", "anthropic", "google_genai"}
+        supported = set(SUPPORTED_PROVIDERS)
         for name, selected in (("PLANNER_PROVIDER", planner_provider), ("WORKER_PROVIDER", worker_provider)):
             if selected not in supported:
                 raise SettingsError(f"{name} must be one of: {', '.join(sorted(supported))}")
@@ -91,6 +103,7 @@ class Settings:
             openai_base_url=value("OPENAI_BASE_URL"),
             anthropic_api_key=value("ANTHROPIC_API_KEY"),
             google_api_key=value("GOOGLE_API_KEY"),
+            openrouter_api_key=value("OPENROUTER_API_KEY"),
             planner_provider=planner_provider,
             worker_provider=worker_provider,
             planner_model=value("PLANNER_MODEL") or global_model,
@@ -122,7 +135,8 @@ class Settings:
         """Return the configured global API key for one supported model provider."""
         return {"openai": self.openai_api_key,
                 "anthropic": self.anthropic_api_key,
-                "google_genai": self.google_api_key}.get(provider or "")
+                "google_genai": self.google_api_key,
+                "openrouter": self.openrouter_api_key}.get(provider or "")
 
     def api_key_for_role(self, role: str) -> str | None:
         """Return a role-specific API key, falling back to the global provider key.
@@ -149,11 +163,19 @@ class Settings:
 
         Returns:
             ``PLANNER_BASE_URL``/``WORKER_BASE_URL`` when set, otherwise the
-            global OpenAI-compatible base URL.
+            global ``OPENAI_BASE_URL`` for OpenAI-compatible providers and
+            ``None`` for native Anthropic/Google endpoints.
         """
         normalized_role = self._normalize_role(role)
-        role_url = self.planner_base_url if normalized_role == "planner" else self.worker_base_url
-        return role_url or self.openai_base_url
+        if normalized_role == "planner":
+            provider, role_url = self.planner_provider, self.planner_base_url
+        else:
+            provider, role_url = self.worker_provider, self.worker_base_url
+        if role_url:
+            return role_url
+        if provider in OPENAI_COMPATIBLE_PROVIDERS:
+            return self.openai_base_url
+        return None
 
     def model_config(self, role: str) -> tuple[str, str, str]:
         """Return provider, model name, and non-empty key for Planner or Worker."""
@@ -166,5 +188,8 @@ class Settings:
             raise SettingsError(f"{normalized_role} provider and model must be configured")
         api_key = self.api_key_for_role(normalized_role)
         if not api_key:
-            raise SettingsError(f"API key for {provider} is not configured")
+            if provider == "ollama":
+                api_key = "ollama"
+            else:
+                raise SettingsError(f"API key for {provider} is not configured")
         return provider, model, api_key

@@ -43,6 +43,7 @@
         <button class="nav-item flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100" data-tab="assets"><span>02</span>Assets &amp; Findings</button>
         <button class="nav-item flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100" data-tab="scope"><span>03</span>Scope Editor</button>
         <button class="nav-item flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100" data-tab="reports"><span>04</span>Reports</button>
+        <button class="nav-item flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100" data-tab="llm"><span>05</span>LLM Settings</button>
       </nav>
       <div class="mt-auto hidden border-t border-zinc-800 px-5 py-4 text-xs text-zinc-500 md:block">Scope-bound · isolated execution</div>
     </aside>
@@ -124,6 +125,103 @@
           <div class="flex items-center justify-between border-b border-zinc-800 px-4 py-4"><div><h2 class="font-medium">Assessment reports</h2><p class="text-xs text-zinc-500">Markdown and JSON reports from reports/ and workspace/</p></div><button id="refresh-reports" class="rounded-lg border border-zinc-700 px-3 py-2 text-xs hover:bg-zinc-800">Refresh</button></div>
           <div id="reports" class="divide-y divide-zinc-800"></div>
         </article>
+      </section>
+
+      <section id="tab-llm" class="tab-panel hidden space-y-5">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 class="text-lg font-medium">LLM Settings &amp; Connection Test</h2>
+            <p class="mt-1 text-sm text-zinc-500">Configure Planner and Worker providers independently. API keys are stored only in the local <code class="text-zinc-400">.env</code> file and masked when displayed.</p>
+          </div>
+          <button id="llm-save" type="button" class="rounded-lg bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 hover:bg-white disabled:opacity-50">Save Settings</button>
+        </div>
+        <p id="llm-save-message" class="min-h-5 text-sm text-zinc-400" role="status" aria-live="polite"></p>
+
+        <div class="grid gap-5 xl:grid-cols-2">
+          <article class="surface rounded-xl p-4 md:p-5" data-llm-card="planner">
+            <div class="mb-4 flex items-start justify-between gap-3">
+              <div><h3 class="font-medium">Planner LLM</h3><p class="text-xs text-zinc-500">Planning model with explicit token and timeout bounds.</p></div>
+              <span class="rounded-full border border-zinc-700 px-2.5 py-1 text-xs text-zinc-400">Planner</span>
+            </div>
+            <div class="space-y-3">
+              <label class="block text-xs text-zinc-400">Provider
+                <select id="llm-planner-provider" class="field mt-1 w-full rounded-lg px-3 py-2 text-sm">
+                  <option value="openrouter">openrouter</option>
+                  <option value="openai">openai</option>
+                  <option value="anthropic">anthropic</option>
+                  <option value="google_genai">google_genai</option>
+                  <option value="ollama">ollama</option>
+                </select>
+              </label>
+              <label class="block text-xs text-zinc-400">Base URL
+                <input id="llm-planner-base-url" type="url" class="field mt-1 w-full rounded-lg px-3 py-2 text-sm" placeholder="https://openrouter.ai/api/v1" spellcheck="false" autocomplete="off">
+                <span class="mt-1 block text-[11px] text-zinc-500">Auto-filled from the provider preset; edit it for proxies or custom endpoints.</span>
+              </label>
+              <label class="block text-xs text-zinc-400">API Key
+                <div class="mt-1 flex gap-2">
+                  <input id="llm-planner-api-key" type="password" class="field min-w-0 flex-1 rounded-lg px-3 py-2 text-sm" placeholder="Enter API key" autocomplete="new-password" spellcheck="false">
+                  <button id="llm-planner-key-toggle" type="button" class="shrink-0 rounded-lg border border-zinc-700 px-3 py-2 text-xs hover:bg-zinc-800" aria-label="Show API key" aria-pressed="false">Show</button>
+                </div>
+                <span class="mt-1 block text-[11px] text-zinc-500">Leave blank to keep the saved key. New keys are written to <code>.env</code>.</span>
+              </label>
+              <label class="block text-xs text-zinc-400">Model Name
+                <input id="llm-planner-model" type="text" class="field mt-1 w-full rounded-lg px-3 py-2 text-sm" placeholder="e.g. gpt-4o-mini" spellcheck="false" autocomplete="off">
+              </label>
+              <div class="grid gap-3 sm:grid-cols-2">
+                <label class="block text-xs text-zinc-400">Max Tokens
+                  <input id="planner-max-tokens" type="number" min="256" max="32768" step="1" class="field mt-1 w-full rounded-lg px-3 py-2 text-sm" placeholder="4096">
+                  <span class="mt-1 block text-[11px] text-zinc-500">256–32768 tokens per Planner call</span>
+                </label>
+                <label class="block text-xs text-zinc-400">Timeout Seconds
+                  <input id="planner-timeout-seconds" type="number" min="5" max="3600" step="1" class="field mt-1 w-full rounded-lg px-3 py-2 text-sm" placeholder="120">
+                  <span class="mt-1 block text-[11px] text-zinc-500">5–3600 seconds per Planner call</span>
+                </label>
+              </div>
+              <div class="flex flex-wrap items-center gap-3 pt-1">
+                <button id="llm-planner-test" type="button" class="rounded-lg border border-zinc-600 bg-zinc-900 px-3 py-2 text-sm hover:bg-zinc-800 disabled:opacity-50">Test Connection</button>
+                <span class="text-xs text-zinc-500">Sends a lightweight "Reply with OK" prompt.</span>
+              </div>
+              <div id="llm-planner-test-result" class="hidden rounded-lg border px-3 py-2 text-xs" role="status" aria-live="polite"></div>
+            </div>
+          </article>
+
+          <article class="surface rounded-xl p-4 md:p-5" data-llm-card="worker">
+            <div class="mb-4 flex items-start justify-between gap-3">
+              <div><h3 class="font-medium">Worker LLM</h3><p class="text-xs text-zinc-500">Execution model that generates sandbox scripts from intents.</p></div>
+              <span class="rounded-full border border-zinc-700 px-2.5 py-1 text-xs text-zinc-400">Worker</span>
+            </div>
+            <div class="space-y-3">
+              <label class="block text-xs text-zinc-400">Provider
+                <select id="llm-worker-provider" class="field mt-1 w-full rounded-lg px-3 py-2 text-sm">
+                  <option value="openrouter">openrouter</option>
+                  <option value="openai">openai</option>
+                  <option value="anthropic">anthropic</option>
+                  <option value="google_genai">google_genai</option>
+                  <option value="ollama">ollama</option>
+                </select>
+              </label>
+              <label class="block text-xs text-zinc-400">Base URL
+                <input id="llm-worker-base-url" type="url" class="field mt-1 w-full rounded-lg px-3 py-2 text-sm" placeholder="https://openrouter.ai/api/v1" spellcheck="false" autocomplete="off">
+                <span class="mt-1 block text-[11px] text-zinc-500">Auto-filled from the provider preset; edit it for proxies or custom endpoints.</span>
+              </label>
+              <label class="block text-xs text-zinc-400">API Key
+                <div class="mt-1 flex gap-2">
+                  <input id="llm-worker-api-key" type="password" class="field min-w-0 flex-1 rounded-lg px-3 py-2 text-sm" placeholder="Enter API key" autocomplete="new-password" spellcheck="false">
+                  <button id="llm-worker-key-toggle" type="button" class="shrink-0 rounded-lg border border-zinc-700 px-3 py-2 text-xs hover:bg-zinc-800" aria-label="Show API key" aria-pressed="false">Show</button>
+                </div>
+                <span class="mt-1 block text-[11px] text-zinc-500">Leave blank to keep the saved key. New keys are written to <code>.env</code>.</span>
+              </label>
+              <label class="block text-xs text-zinc-400">Model Name
+                <input id="llm-worker-model" type="text" class="field mt-1 w-full rounded-lg px-3 py-2 text-sm" placeholder="e.g. qwen2.5-coder:7b" spellcheck="false" autocomplete="off">
+              </label>
+              <div class="flex flex-wrap items-center gap-3 pt-1">
+                <button id="llm-worker-test" type="button" class="rounded-lg border border-zinc-600 bg-zinc-900 px-3 py-2 text-sm hover:bg-zinc-800 disabled:opacity-50">Test Connection</button>
+                <span class="text-xs text-zinc-500">Sends a lightweight "Reply with OK" prompt.</span>
+              </div>
+              <div id="llm-worker-test-result" class="hidden rounded-lg border px-3 py-2 text-xs" role="status" aria-live="polite"></div>
+            </div>
+          </article>
+        </div>
       </section>
       <footer class="mt-8 text-xs text-zinc-600">ARTEX-code · Authorized assessments only · Docker host networking is denied</footer>
     </main>
